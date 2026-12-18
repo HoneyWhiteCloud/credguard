@@ -1,0 +1,6 @@
+id=credguard
+name=CredGuard
+version=v0.4.0-alpha.3
+versionCode=6
+author=CredGuard
+description=Lightweight eBPF privilege escalation, LKM, kTLS, and SELinux monitor daemon (pair with CredGuard Android app).

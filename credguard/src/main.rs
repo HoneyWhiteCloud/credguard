@@ -1,0 +1,923 @@
+mod config;
+mod integrity;
+mod logger;
+mod notify;
+mod procfs;
+mod selinux;
+
+use std::{
+    collections::HashMap,
+    fs,
+    mem::size_of,
+    path::{Path, PathBuf},
+    ptr,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{bail, Context};
+use aya::{
+    maps::{Array, MapData, RingBuf},
+    programs::{KProbe, TracePoint},
+    Ebpf,
+};
+use credguard_common::{
+    Event, EventKind, CFG_FLAG_WATCH_ISOLATED, CFG_FLAG_WATCH_SHELL, CFG_FLAG_WATCH_SYSTEM,
+    CFG_IDX_FLAGS, CFG_IDX_TARGET_UID_MAX, CFG_IDX_UID_MAX, CFG_IDX_UID_MIN, MAX_COMM_LEN,
+};
+use log::{error, info, warn};
+use serde::Serialize;
+use tokio::io::{unix::AsyncFd, Interest};
+use tokio::signal::unix::{signal, SignalKind};
+
+use crate::{
+    config::Config,
+    integrity::{IntegrityMonitor, IntegrityViolation},
+    logger::JsonlLogger,
+    notify::{send_test_notification_sync, Notifier},
+    procfs::ProcSnapshot,
+    selinux::{read_enforce_file, SelinuxMonitor, SelinuxTransition, SELINUX_ENFORCE_PATH},
+};
+
+const DEFAULT_CONFIG_PATH: &str = "/data/adb/credguard/config.toml";
+const DEFAULT_BPF_PATH: &str = "/data/adb/modules/credguard/bin/credguard.bpf.o";
+const DEFAULT_LOG_PATH: &str = "/data/adb/credguard/events.jsonl";
+const RATE_LIMIT_STALE_SECS: u64 = 300;
+const RATE_LIMIT_PRUNE_INTERVAL: usize = 256;
+const MODULE_LOAD_DEDUP_SECS: u64 = 1;
+
+struct CliArgs {
+    config: PathBuf,
+    bpf: PathBuf,
+    log: PathBuf,
+    check_env: bool,
+    dump_config_json: bool,
+    write_config_json: Option<PathBuf>,
+    test_notify: bool,
+    reset_baseline: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct LogRecord {
+    unix_ts_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ktime_ns: Option<u64>,
+    severity: &'static str,
+    event: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_uid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_uid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comm: Option<String>,
+    suppressed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suppressed_repeats: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selinux_enforce: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    integrity: Option<IntegrityViolation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proc: Option<ProcSnapshot>,
+}
+
+enum RateLimitOutcome {
+    Emit { skipped_since_last: u64 },
+    Drop,
+}
+
+type RateKey = (u32, u32, [u8; MAX_COMM_LEN]);
+
+struct RateLimiter {
+    window: Duration,
+    by_uid_comm: bool,
+    entries: HashMap<RateKey, (Instant, u64)>,
+    checks: usize,
+}
+
+impl RateLimiter {
+    fn new(window_secs: u64, by_uid_comm: bool) -> Self {
+        Self {
+            window: Duration::from_secs(window_secs),
+            by_uid_comm,
+            entries: HashMap::new(),
+            checks: 0,
+        }
+    }
+
+    fn check(
+        &mut self,
+        kind: EventKind,
+        pid: u32,
+        uid: u32,
+        comm: [u8; MAX_COMM_LEN],
+        now: Instant,
+    ) -> RateLimitOutcome {
+        if kind.bypass_rate_limit() || self.window.is_zero() {
+            return RateLimitOutcome::Emit {
+                skipped_since_last: 0,
+            };
+        }
+
+        self.checks = self.checks.wrapping_add(1);
+        if self.checks.is_multiple_of(RATE_LIMIT_PRUNE_INTERVAL) {
+            self.prune(now);
+        }
+
+        let key = if self.by_uid_comm {
+            (kind as u32, uid, comm)
+        } else {
+            (kind as u32, pid, [0u8; MAX_COMM_LEN])
+        };
+
+        match self.entries.get_mut(&key) {
+            Some((last_emit, dropped)) => {
+                if now.duration_since(*last_emit) < self.window {
+                    *dropped += 1;
+                    RateLimitOutcome::Drop
+                } else {
+                    let skipped = *dropped;
+                    *last_emit = now;
+                    *dropped = 0;
+                    RateLimitOutcome::Emit {
+                        skipped_since_last: skipped,
+                    }
+                }
+            }
+            None => {
+                self.entries.insert(key, (now, 0));
+                RateLimitOutcome::Emit {
+                    skipped_since_last: 0,
+                }
+            }
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        let max_age = Duration::from_secs(RATE_LIMIT_STALE_SECS).max(self.window);
+        self.entries
+            .retain(|_, (last_emit, _)| now.duration_since(*last_emit) <= max_age);
+    }
+}
+
+struct RuntimeContext<'a> {
+    config: &'a Config,
+    rate_limiter: &'a mut RateLimiter,
+    module_load_dedup: &'a mut HashMap<u32, Instant>,
+    integrity: &'a mut IntegrityMonitor,
+    notifier: &'a mut Notifier,
+    logger: &'a mut JsonlLogger,
+    pending_selinux_check: &'a mut Option<tokio::time::Instant>,
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> anyhow::Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    let args = match parse_args()? {
+        Some(args) => args,
+        None => return Ok(()),
+    };
+
+    if args.check_env {
+        print_env_report();
+        return Ok(());
+    }
+    if args.dump_config_json {
+        let cfg = Config::load_or_default(&args.config);
+        println!("{}", serde_json::to_string_pretty(&cfg)?);
+        return Ok(());
+    }
+    if let Some(json_path) = &args.write_config_json {
+        let raw = fs::read_to_string(json_path)
+            .with_context(|| format!("failed to read {}", json_path.display()))?;
+        let mut cfg: Config = serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse JSON config from {}", json_path.display()))?;
+        cfg.validate();
+        cfg.write_toml_atomic(&args.config)?;
+        println!("Saved config to {}", args.config.display());
+        return Ok(());
+    }
+    if args.test_notify {
+        let cfg = Config::load_or_default(&args.config);
+        let out = send_test_notification_sync(&cfg.notify_app_package, cfg.notify_fallback_shell)?;
+        println!("{out}");
+        return Ok(());
+    }
+    let baseline_path = args.log.with_file_name("baseline.json");
+    if args.reset_baseline {
+        if baseline_path.exists() {
+            fs::remove_file(&baseline_path)
+                .with_context(|| format!("failed to remove {}", baseline_path.display()))?;
+        }
+        println!("Cleared integrity baseline cache {}", baseline_path.display());
+        return Ok(());
+    }
+
+    let config = Config::load_or_default(&args.config);
+    let mut logger = JsonlLogger::new(args.log.clone(), config.max_log_bytes)?;
+    let mut notifier = Notifier::spawn(&config);
+    let mut integrity = IntegrityMonitor::new_with_cache(&config.integrity_files, &baseline_path);
+    info!(
+        "Integrity monitor baselined {} read-only files",
+        integrity.len()
+    );
+
+    for violation in integrity.poll_all() {
+        log_integrity_violation(&mut logger, &mut notifier, violation, None);
+    }
+
+    bump_memlock_rlimit();
+
+    info!("Loading eBPF object from {}", args.bpf.display());
+    let mut bpf = Ebpf::load_file(&args.bpf)
+        .with_context(|| format!("failed to load eBPF object {}", args.bpf.display()))?;
+
+    configure_bpf_flags(&mut bpf, &config)?;
+    attach_probes(&mut bpf, &config)?;
+
+    let ring_map = bpf
+        .take_map("EVENTS")
+        .context("eBPF object missing EVENTS ring buffer map")?;
+    let ring = RingBuf::try_from(ring_map).context("EVENTS map is not a RingBuf")?;
+    // SAFETY: `ring` owns a valid open BPF ringbuf fd for the lifetime of `AsyncFd`.
+    let mut async_ring = unsafe { AsyncFd::register_with_interest(ring, Interest::READABLE) }
+        .map_err(|err| anyhow::anyhow!("failed to register RingBuf with epoll: {err}"))?;
+
+    let mut selinux_mon = SelinuxMonitor::new(SELINUX_ENFORCE_PATH);
+    if let Some(transition) = selinux_mon.init() {
+        log_selinux_transition(&mut logger, &mut notifier, transition);
+    }
+
+    let mut rate_limiter = RateLimiter::new(config.rate_limit_secs, config.rate_limit_by_uid_comm);
+    let mut module_load_dedup: HashMap<u32, Instant> = HashMap::new();
+    let mut pending_selinux_check: Option<tokio::time::Instant> = None;
+    let mut sigterm = signal(SignalKind::terminate()).context("failed to bind SIGTERM handler")?;
+
+    let selinux_enabled = config.selinux_poll_secs > 0;
+    let mut selinux_tick = tokio::time::interval(Duration::from_secs(config.selinux_poll_secs.max(1)));
+    selinux_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let integrity_enabled = config.integrity_poll_secs > 0 && integrity.len() > 0;
+    let mut integrity_tick =
+        tokio::time::interval(Duration::from_secs(config.integrity_poll_secs.max(1)));
+    integrity_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    info!(
+        "CredGuard v{} daemon started (uid={}..{}, target<= {}, shell={}, system={}, isolated={}), logging to {}",
+        env!("CARGO_PKG_VERSION"),
+        config.uid_min,
+        config.uid_max,
+        config.target_uid_max,
+        config.watch_shell_uid,
+        config.watch_system_uid,
+        config.watch_isolated_uid,
+        args.log.display()
+    );
+
+    loop {
+        tokio::select! {
+            readable = async_ring.readable_mut() => {
+                let mut guard = readable.context("RingBuf AsyncFd poll failed")?;
+                let mut ctx = RuntimeContext {
+                    config: &config,
+                    rate_limiter: &mut rate_limiter,
+                    module_load_dedup: &mut module_load_dedup,
+                    integrity: &mut integrity,
+                    notifier: &mut notifier,
+                    logger: &mut logger,
+                    pending_selinux_check: &mut pending_selinux_check,
+                };
+                drain_ringbuf(&mut guard, &mut ctx);
+            }
+            _ = wait_optional_tick(&mut selinux_tick, selinux_enabled) => {
+                if let Some(transition) = selinux_mon.poll() {
+                    log_selinux_transition(&mut logger, &mut notifier, transition);
+                }
+            }
+            _ = wait_until(pending_selinux_check) => {
+                pending_selinux_check = None;
+                if let Some(transition) = selinux_mon.poll() {
+                    log_selinux_transition(&mut logger, &mut notifier, transition);
+                }
+            }
+            _ = wait_optional_tick(&mut integrity_tick, integrity_enabled) => {
+                for violation in integrity.poll_all() {
+                    log_integrity_violation(&mut logger, &mut notifier, violation, None);
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                info!("Received SIGINT, shutting down");
+                break;
+            }
+            _ = sigterm.recv() => {
+                info!("Received SIGTERM, shutting down");
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn configure_bpf_flags(bpf: &mut Ebpf, config: &Config) -> anyhow::Result<()> {
+    let mut flags = 0u32;
+    if config.watch_shell_uid {
+        flags |= CFG_FLAG_WATCH_SHELL;
+    }
+    if config.watch_system_uid {
+        flags |= CFG_FLAG_WATCH_SYSTEM;
+    }
+    if config.watch_isolated_uid {
+        flags |= CFG_FLAG_WATCH_ISOLATED;
+    }
+
+    let mut cfg_map: Array<_, u32> = Array::try_from(
+        bpf.map_mut("CONFIG")
+            .context("eBPF object missing CONFIG map")?,
+    )
+    .context("CONFIG map is not an Array<u32>")?;
+    cfg_map
+        .set(CFG_IDX_FLAGS, &flags, 0)
+        .context("failed to write CONFIG[flags]")?;
+    cfg_map
+        .set(CFG_IDX_UID_MIN, &config.uid_min, 0)
+        .context("failed to write CONFIG[uid_min]")?;
+    cfg_map
+        .set(CFG_IDX_UID_MAX, &config.uid_max, 0)
+        .context("failed to write CONFIG[uid_max]")?;
+    cfg_map
+        .set(CFG_IDX_TARGET_UID_MAX, &config.target_uid_max, 0)
+        .context("failed to write CONFIG[target_uid_max]")?;
+    Ok(())
+}
+
+async fn wait_optional_tick(interval: &mut tokio::time::Interval, enabled: bool) {
+    if enabled {
+        interval.tick().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn wait_until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(ts) => tokio::time::sleep_until(ts).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn drain_ringbuf(
+    guard: &mut tokio::io::unix::AsyncFdReadyMutGuard<'_, RingBuf<MapData>>,
+    ctx: &mut RuntimeContext<'_>,
+) {
+    loop {
+        while let Some(item) = guard.get_inner_mut().next() {
+            if let Some(event) = decode_event(&item) {
+                drop(item);
+                handle_event(event, ctx);
+            }
+        }
+        guard.clear_ready();
+        if let Some(item) = guard.get_inner_mut().next() {
+            if let Some(event) = decode_event(&item) {
+                drop(item);
+                handle_event(event, ctx);
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+fn decode_event(bytes: &[u8]) -> Option<Event> {
+    if bytes.len() < size_of::<Event>() {
+        warn!(
+            "Dropping truncated ringbuf item ({} < {})",
+            bytes.len(),
+            size_of::<Event>()
+        );
+        return None;
+    }
+    // SAFETY: length >= size_of::<Event>() is checked above and `read_unaligned` handles any alignment.
+    Some(unsafe { ptr::read_unaligned(bytes.as_ptr().cast::<Event>()) })
+}
+
+fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
+    let Some(kind) = EventKind::from_u32(event.kind) else {
+        warn!("Ignoring unknown eBPF event kind {}", event.kind);
+        return;
+    };
+
+    if kind == EventKind::PrivilegedExec && !ctx.config.watch_privileged_exec {
+        return;
+    }
+
+    let now = Instant::now();
+    if kind == EventKind::ModuleLoad {
+        if let Some(&prev) = ctx.module_load_dedup.get(&event.pid) {
+            if now.duration_since(prev) < Duration::from_secs(MODULE_LOAD_DEDUP_SECS) {
+                return;
+            }
+        }
+        if ctx.module_load_dedup.len() > 64 {
+            ctx.module_load_dedup
+                .retain(|_, ts| now.duration_since(*ts) <= Duration::from_secs(60));
+        }
+        ctx.module_load_dedup.insert(event.pid, now);
+    }
+
+    let skipped = match ctx
+        .rate_limiter
+        .check(kind, event.pid, event.old_uid, event.comm, now)
+    {
+        RateLimitOutcome::Drop => return,
+        RateLimitOutcome::Emit { skipped_since_last } => skipped_since_last,
+    };
+
+    let comm = comm_to_string(&event.comm);
+    let include_parent = matches!(
+        kind,
+        EventKind::UidEscalation
+            | EventKind::CommitCreds
+            | EventKind::ModuleLoad
+            | EventKind::SelinuxWriteEnforce
+            | EventKind::PrivilegedExec
+            | EventKind::KtlsAttach
+    );
+    let include_fds = kind == EventKind::ModuleLoad;
+    let snapshot = ProcSnapshot::capture_with(event.pid, include_parent, include_fds);
+
+    if ctx.config.is_art_startup_noise(kind, &snapshot) {
+        return;
+    }
+
+    let mut reason = None;
+    let mut selinux_enforce = None;
+
+    match kind {
+        EventKind::PrivilegedExec => {
+            if let Some(exe) = snapshot.exe.as_deref() {
+                if let Some(violation) = ctx.integrity.check_path(Path::new(exe)) {
+                    log_integrity_violation(ctx.logger, ctx.notifier, violation, Some(event.pid));
+                }
+            }
+            reason = ctx.config.suspicious_exec_reason(&snapshot);
+            if reason.is_none() && !ctx.config.log_all_privileged_exec {
+                return;
+            }
+        }
+        EventKind::SelinuxWriteEnforce => {
+            selinux_enforce = read_enforce_file(Path::new(SELINUX_ENFORCE_PATH));
+        }
+        EventKind::ModuleLoad => {
+            *ctx.pending_selinux_check =
+                Some(tokio::time::Instant::now() + Duration::from_millis(250));
+        }
+        _ => {}
+    }
+
+    let suppressed = ctx
+        .config
+        .is_allowed(kind, event.old_uid, &comm, snapshot.exe.as_deref());
+    let is_alert = match kind {
+        EventKind::PrivilegedExec => reason.is_some() && !suppressed,
+        _ => kind.is_critical() && !suppressed,
+    };
+    let severity = if is_alert { "critical" } else { "info" };
+
+    if severity == "critical" {
+        warn!(
+            "ALERT [{}] reason={:?} pid={} tid={} uid={}->{} comm={} exe={:?} ppid={:?} pcomm={:?}",
+            kind.as_str(),
+            reason,
+            event.pid,
+            event.tid,
+            event.old_uid,
+            event.new_uid,
+            comm,
+            snapshot.exe,
+            snapshot.ppid,
+            snapshot.parent_comm
+        );
+    }
+
+    if !suppressed {
+        let (title, body) = format_event_notification(kind, reason, &event, &comm, &snapshot);
+        ctx.notifier.notify(kind.as_str(), severity, title, body);
+    }
+
+    let record = LogRecord {
+        unix_ts_ms: unix_ts_ms(),
+        ktime_ns: Some(event.ts_ns),
+        severity,
+        event: kind.as_str(),
+        reason,
+        pid: Some(event.pid),
+        tid: Some(event.tid),
+        old_uid: Some(event.old_uid),
+        new_uid: Some(event.new_uid),
+        gid: Some(event.gid),
+        comm: Some(comm),
+        suppressed,
+        suppressed_repeats: (skipped > 0).then_some(skipped),
+        selinux_enforce,
+        integrity: None,
+        proc: Some(snapshot),
+    };
+
+    if let Err(err) = ctx.logger.write_record(&record) {
+        error!("Failed to write event record: {err}");
+    }
+}
+
+fn format_event_notification(
+    kind: EventKind,
+    reason: Option<&'static str>,
+    event: &Event,
+    comm: &str,
+    snapshot: &ProcSnapshot,
+) -> (String, String) {
+    let exe = snapshot.exe.as_deref().unwrap_or(comm);
+    let title = match kind {
+        EventKind::UidEscalation | EventKind::CommitCreds => {
+            format!("CredGuard 高危告警: 检测到提权 ({} -> {})", event.old_uid, event.new_uid)
+        }
+        EventKind::ModuleLoad => "CredGuard 高危告警: 内核模块加载".to_string(),
+        EventKind::SelinuxWriteEnforce => "CredGuard 高危告警: SELinux 状态被修改".to_string(),
+        EventKind::PrivilegedExec => {
+            format!("CredGuard 高危告警: 异常特权执行 ({})", reason.unwrap_or("suspicious"))
+        }
+        EventKind::KtlsAttach => "CredGuard 高危告警: 检测到 kTLS 挂载".to_string(),
+        _ => format!("CredGuard 事件: {}", kind.as_str()),
+    };
+    let fd_hint = snapshot
+        .notable_fds
+        .as_ref()
+        .and_then(|fds| fds.first())
+        .map(|f| format!(" | fd={f}"))
+        .unwrap_or_default();
+    let body = format!(
+        "PID {} ({comm}) UID {}->{} | exe={exe}{fd_hint}",
+        event.pid, event.old_uid, event.new_uid
+    );
+    (title, body)
+}
+
+fn log_selinux_transition(
+    logger: &mut JsonlLogger,
+    notifier: &mut Notifier,
+    transition: SelinuxTransition,
+) {
+    warn!("SELinux state event: {}", transition.as_event_str());
+    let severity = transition.severity();
+    if severity == "critical" {
+        notifier.notify(
+            transition.as_event_str(),
+            severity,
+            "CredGuard 高危告警: SELinux 已降级为 Permissive".to_string(),
+            format!("检测到事件 {}，内核强访问控制已失效。", transition.as_event_str()),
+        );
+    }
+    let record = LogRecord {
+        unix_ts_ms: unix_ts_ms(),
+        ktime_ns: None,
+        severity,
+        event: transition.as_event_str(),
+        reason: None,
+        pid: None,
+        tid: None,
+        old_uid: None,
+        new_uid: None,
+        gid: None,
+        comm: None,
+        suppressed: false,
+        suppressed_repeats: None,
+        selinux_enforce: None,
+        integrity: None,
+        proc: None,
+    };
+    if let Err(err) = logger.write_record(&record) {
+        error!("Failed to write SELinux transition record: {err}");
+    }
+}
+
+fn log_integrity_violation(
+    logger: &mut JsonlLogger,
+    notifier: &mut Notifier,
+    violation: IntegrityViolation,
+    pid: Option<u32>,
+) {
+    warn!(
+        "ALERT [file_integrity_mismatch] path={} expected={} actual={} pid={:?}",
+        violation.path, violation.expected_sha256, violation.actual_sha256, pid
+    );
+    notifier.notify(
+        "file_integrity_mismatch",
+        "critical",
+        format!("CredGuard 高危告警: 系统文件被篡改 ({})", violation.path),
+        format!(
+            "SHA-256 偏离基线: {} -> {}",
+            &violation.expected_sha256[..12.min(violation.expected_sha256.len())],
+            &violation.actual_sha256[..12.min(violation.actual_sha256.len())]
+        ),
+    );
+    let record = LogRecord {
+        unix_ts_ms: unix_ts_ms(),
+        ktime_ns: None,
+        severity: "critical",
+        event: "file_integrity_mismatch",
+        reason: Some("sha256_baseline_changed"),
+        pid,
+        tid: None,
+        old_uid: None,
+        new_uid: None,
+        gid: None,
+        comm: None,
+        suppressed: false,
+        suppressed_repeats: None,
+        selinux_enforce: None,
+        integrity: Some(violation),
+        proc: None,
+    };
+    if let Err(err) = logger.write_record(&record) {
+        error!("Failed to write integrity violation record: {err}");
+    }
+}
+
+fn attach_probes(bpf: &mut Ebpf, config: &Config) -> anyhow::Result<()> {
+    attach_tracepoint(bpf, "sched_process_fork", "sched", "sched_process_fork")?;
+    attach_tracepoint(bpf, "sched_process_exec", "sched", "sched_process_exec")?;
+    attach_tracepoint(bpf, "sched_process_exit", "sched", "sched_process_exit")?;
+
+    try_attach_kprobe(bpf, "kret_commit_creds", "commit_creds", "kretprobe");
+
+    if config.watch_raw_sys_exit {
+        if let Err(err) = attach_tracepoint(bpf, "sys_exit_all", "raw_syscalls", "sys_exit") {
+            warn!("Failed to attach raw_syscalls/sys_exit (continuing): {err:#}");
+        }
+    }
+
+    if config.watch_module_load {
+        try_attach_kprobe(bpf, "kp_init_module", "__arm64_sys_init_module", "kprobe");
+        try_attach_kprobe(bpf, "kp_finit_module", "__arm64_sys_finit_module", "kprobe");
+        if let Err(err) = attach_tracepoint(bpf, "tp_module_load", "module", "module_load") {
+            warn!("Failed to attach module/module_load (continuing): {err:#}");
+        }
+    }
+
+    if config.watch_selinux_write {
+        try_attach_kprobe(bpf, "kp_sel_write_enforce", "sel_write_enforce", "kprobe");
+        try_attach_kprobe(
+            bpf,
+            "kp_selinux_setenforce",
+            "selinux_status_update_setenforce",
+            "kprobe",
+        );
+    }
+
+    if config.watch_ktls {
+        try_attach_kprobe(bpf, "kp_tls_init", "tls_init", "kprobe");
+        try_attach_kprobe(bpf, "kp_tcp_set_ulp", "tcp_set_ulp", "kprobe");
+    }
+
+    for syscall in &config.watched_syscalls {
+        let Some((prog_name, sym_name)) = syscall_kprobe_spec(syscall) else {
+            warn!("Unknown watched_syscalls entry '{syscall}', skipping");
+            continue;
+        };
+        try_attach_kprobe(bpf, prog_name, sym_name, "kprobe");
+    }
+
+    Ok(())
+}
+
+fn try_attach_kprobe(bpf: &mut Ebpf, prog_name: &str, fn_name: &str, kind_label: &str) {
+    if let Err(err) = attach_kprobe(bpf, prog_name, fn_name, kind_label) {
+        warn!("Failed to attach {kind_label}/{fn_name} (continuing): {err:#}");
+    }
+}
+
+fn attach_tracepoint(
+    bpf: &mut Ebpf,
+    prog_name: &str,
+    category: &str,
+    tp_name: &str,
+) -> anyhow::Result<()> {
+    let prog: &mut TracePoint = bpf
+        .program_mut(prog_name)
+        .with_context(|| format!("missing tracepoint program '{prog_name}'"))?
+        .try_into()
+        .with_context(|| format!("program '{prog_name}' is not a TracePoint"))?;
+    prog.load()
+        .with_context(|| format!("failed to load tracepoint '{prog_name}'"))?;
+    prog.attach(category, tp_name)
+        .with_context(|| format!("failed to attach {category}/{tp_name}"))?;
+    info!("Attached tracepoint {category}/{tp_name}");
+    Ok(())
+}
+
+fn attach_kprobe(
+    bpf: &mut Ebpf,
+    prog_name: &str,
+    fn_name: &str,
+    kind_label: &str,
+) -> anyhow::Result<()> {
+    let prog: &mut KProbe = bpf
+        .program_mut(prog_name)
+        .with_context(|| format!("missing {kind_label} program '{prog_name}'"))?
+        .try_into()
+        .with_context(|| format!("program '{prog_name}' is not a KProbe"))?;
+    prog.load()
+        .with_context(|| format!("failed to load {kind_label} '{prog_name}'"))?;
+    prog.attach(fn_name, 0)
+        .with_context(|| format!("failed to attach {kind_label}/{fn_name}"))?;
+    info!("Attached {kind_label}/{fn_name}");
+    Ok(())
+}
+
+fn syscall_kprobe_spec(syscall: &str) -> Option<(&'static str, &'static str)> {
+    match syscall {
+        "io_uring_setup" => Some(("kp_io_uring_setup", "__arm64_sys_io_uring_setup")),
+        "userfaultfd" => Some(("kp_userfaultfd", "__arm64_sys_userfaultfd")),
+        "bpf" => Some(("kp_bpf", "__arm64_sys_bpf")),
+        "ptrace" => Some(("kp_ptrace", "__arm64_sys_ptrace")),
+        "memfd_create" => Some(("kp_memfd_create", "__arm64_sys_memfd_create")),
+        "perf_event_open" => Some(("kp_perf_event_open", "__arm64_sys_perf_event_open")),
+        "unshare" => Some(("kp_unshare", "__arm64_sys_unshare")),
+        "splice" => Some(("kp_splice", "__arm64_sys_splice")),
+        _ => None,
+    }
+}
+
+fn comm_to_string(comm: &[u8]) -> String {
+    let len = comm.iter().position(|&b| b == 0).unwrap_or(comm.len());
+    String::from_utf8_lossy(&comm[..len]).into_owned()
+}
+
+fn unix_ts_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn bump_memlock_rlimit() {
+    let rlim = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: valid `rlimit` struct pointer passed to `setrlimit`.
+    let rc = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &rlim) };
+    if rc != 0 {
+        warn!(
+            "Failed to raise RLIMIT_MEMLOCK (continuing): {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+fn parse_args() -> anyhow::Result<Option<CliArgs>> {
+    let mut config = PathBuf::from(DEFAULT_CONFIG_PATH);
+    let mut bpf = PathBuf::from(DEFAULT_BPF_PATH);
+    let mut log = PathBuf::from(DEFAULT_LOG_PATH);
+    let mut check_env = false;
+    let mut dump_config_json = false;
+    let mut write_config_json = None;
+    let mut test_notify = false;
+    let mut reset_baseline = false;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--config" => {
+                let val = args.next().context("--config requires a path")?;
+                config = PathBuf::from(val);
+            }
+            "--bpf" => {
+                let val = args.next().context("--bpf requires a path")?;
+                bpf = PathBuf::from(val);
+            }
+            "--log" => {
+                let val = args.next().context("--log requires a path")?;
+                log = PathBuf::from(val);
+            }
+            "--check-env" => check_env = true,
+            "--dump-config-json" => dump_config_json = true,
+            "--write-config-json" => {
+                let val = args.next().context("--write-config-json requires a path")?;
+                write_config_json = Some(PathBuf::from(val));
+            }
+            "--test-notify" => test_notify = true,
+            "--reset-baseline" => reset_baseline = true,
+            "--help" | "-h" => {
+                print_help();
+                return Ok(None);
+            }
+            other => bail!("unknown argument '{other}' (use --help for usage)"),
+        }
+    }
+
+    Ok(Some(CliArgs {
+        config,
+        bpf,
+        log,
+        check_env,
+        dump_config_json,
+        write_config_json,
+        test_notify,
+        reset_baseline,
+    }))
+}
+
+fn print_help() {
+    println!(
+        "credguard - observe-only eBPF privilege escalation monitor\n\
+         \n\
+         USAGE:\n\
+           credguard [--config <path>] [--bpf <path>] [--log <path>]\n\
+                     [--check-env | --dump-config-json | --write-config-json <json> | --test-notify | --reset-baseline]\n\
+         \n\
+         DEFAULTS:\n\
+           --config {DEFAULT_CONFIG_PATH}\n\
+           --bpf    {DEFAULT_BPF_PATH}\n\
+           --log    {DEFAULT_LOG_PATH}"
+    );
+}
+
+fn print_env_report() {
+    let tracefs = Path::new("/sys/kernel/tracing").exists()
+        || Path::new("/sys/kernel/debug/tracing").exists();
+    println!("bpffs (/sys/fs/bpf): {}", Path::new("/sys/fs/bpf").exists());
+    println!("tracefs: {tracefs}");
+    println!(
+        "btf (/sys/kernel/btf/vmlinux): {}",
+        Path::new("/sys/kernel/btf/vmlinux").exists()
+    );
+    let lsm = fs::read_to_string("/sys/kernel/security/lsm")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|e| format!("unreadable ({e})"));
+    println!("lsm (/sys/kernel/security/lsm): {lsm}");
+    let enforce = read_enforce_file(Path::new(SELINUX_ENFORCE_PATH))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "unreadable".to_string());
+    println!("selinux enforce ({SELINUX_ENFORCE_PATH}): {enforce}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limiter_suppresses_non_bypassed_events_only() {
+        let mut limiter = RateLimiter::new(10, true);
+        let t0 = Instant::now();
+        let mut comm = [0u8; MAX_COMM_LEN];
+        comm[..7].copy_from_slice(b"exploit");
+
+        for i in 0..5 {
+            assert!(matches!(
+                limiter.check(EventKind::ModuleLoad, 1234, 10_000, comm, t0 + Duration::from_secs(i)),
+                RateLimitOutcome::Emit {
+                    skipped_since_last: 0
+                }
+            ));
+        }
+
+        for kind in [EventKind::SyscallPtrace, EventKind::KtlsAttach] {
+            assert!(matches!(
+                limiter.check(kind, 1234, 10_000, comm, t0),
+                RateLimitOutcome::Emit {
+                    skipped_since_last: 0
+                }
+            ));
+            assert!(matches!(
+                limiter.check(kind, 5678, 10_000, comm, t0 + Duration::from_secs(2)),
+                RateLimitOutcome::Drop
+            ));
+            assert!(matches!(
+                limiter.check(kind, 9999, 10_000, comm, t0 + Duration::from_secs(11)),
+                RateLimitOutcome::Emit {
+                    skipped_since_last: 1
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn comm_decodes_nul_terminated_bytes() {
+        let mut buf = [0u8; 16];
+        buf[..7].copy_from_slice(b"exploit");
+        assert_eq!(comm_to_string(&buf), "exploit");
+
+        let full = *b"0123456789abcdef";
+        assert_eq!(comm_to_string(&full), "0123456789abcdef");
+    }
+}

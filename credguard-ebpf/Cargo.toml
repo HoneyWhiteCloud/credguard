@@ -1,0 +1,30 @@
+[package]
+name = "credguard-ebpf"
+version = "0.3.0-alpha.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "credguard-ebpf"
+path = "src/main.rs"
+
+[dependencies]
+aya-ebpf = "0.3"
+credguard-common = { path = "../credguard-common" }
+
+[profile.dev]
+panic = "abort"
+opt-level = 3
+lto = true
+debug = false
+overflow-checks = false
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+debug = false
+overflow-checks = false

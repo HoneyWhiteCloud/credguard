@@ -1,0 +1,17 @@
+target/
+credguard-ebpf/target/
+dist/
+module/bin/
+android/.gradle/
+android/.idea/
+android/build/
+android/app/build/
+android/probe/build/
+android/probe/src/main/jniLibs/
+android/local.properties
+*.jks
+*.keystore
+*.log
+*.jsonl
+*.jsonl.*
+.DS_Store

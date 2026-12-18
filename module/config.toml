@@ -1,0 +1,119 @@
+# CredGuard 配置文件 (/data/adb/credguard/config.toml)
+# 可在 CredGuard Android 控制端 App 中可视化调整全部参数。
+
+# 是否将 adb shell (uid=2000) / system (uid=1000) / isolated 沙箱 (90000..99999) 纳入监控
+watch_shell_uid = true
+watch_system_uid = false
+watch_isolated_uid = true
+
+# eBPF 内核态监控的来源 UID 范围 (app_id = uid % 100000，1..=99999)
+uid_min = 10000
+uid_max = 99999
+
+# 提权目标 UID 上限（0=仅盯 root，2000=root/system/shell，9999=全部非 App 特权 UID）
+target_uid_max = 9999
+
+# 是否挂载 raw_syscalls:sys_exit，用于捕获绕过 commit_creds() 的 DKOM 直接改 cred->uid 提权。
+watch_raw_sys_exit = true
+
+# 是否监控开机后的内核模块加载 (init_module / finit_module / module_load)
+watch_module_load = true
+
+# 是否实时监控内核 SELinux enforce 状态修改 (sel_write_enforce / setenforce)
+watch_selinux_write = true
+
+# 是否监控 kTLS 初始化 (tls_init / tcp_set_ulp)
+watch_ktls = true
+
+# 是否对 uid=0 的 execve 进行异常父进程/路径/SELinux 域检查
+watch_privileged_exec = true
+log_all_privileged_exec = false
+
+# 监控受控 UID 调用的高危系统调用
+watched_syscalls = [
+  "io_uring_setup",
+  "userfaultfd",
+  "bpf",
+  "ptrace",
+  "memfd_create",
+  "perf_event_open",
+  "unshare",
+  "splice",
+]
+
+# 非提权/非关键类事件的限流窗口（秒），默认按 (事件, uid, comm) 合并短命子进程噪声
+rate_limit_secs = 10
+rate_limit_by_uid_comm = true
+
+# 过滤 Android ART/Zygote 正常启动时的 userfaultfd + memfd_create 噪声
+suppress_art_startup_noise = true
+
+# events.jsonl 单文件最大字节数（默认 5 MiB），超出后轮转为 events.jsonl.1
+max_log_bytes = 5242880
+
+# SELinux enforcing 状态轮询兜底间隔（秒），设为 0 可关闭
+selinux_poll_secs = 5
+
+# 关键只读系统二进制 SHA-256 完整性轮询间隔（秒），基线按 boot_id 持久化，设为 0 可关闭
+integrity_poll_secs = 15
+
+integrity_files = [
+  "/system/bin/iptables",
+  "/system/bin/iptables-restore",
+  "/system/bin/sh",
+  "/apex/com.android.runtime/bin/crash_dump64",
+  "/system/lib64/libc++.so",
+]
+
+# 不应直接拉起交互式 sh 的系统守护进程 comm 列表
+watched_parent_daemons = [
+  "netd",
+  "iptables",
+  "iptables-restore",
+  "ip6tables-restore",
+  "crash_dump64",
+  "system_server",
+  "servicemanager",
+  "zygote64",
+]
+
+# uid=0 执行这些前缀下的文件时直接触发 critical 告警
+suspicious_exec_prefixes = [
+  "/data/local/tmp/",
+  "/dev/",
+  "/sdcard/",
+  "/storage/",
+  "memfd:",
+]
+
+# 实时系统通知开关 (优先唤醒 CredGuard App 发送原生通知，失败时自动降级为 /system/bin/cmd notification post)
+notify_enabled = true
+notify_app_package = "com.credguard.app"
+# 当目标 App 未安装/被禁用（或包名留空）时，是否降级为 com.android.shell 发送通知
+notify_fallback_shell = true
+notify_min_severity = "critical"
+notify_cooldown_secs = 3
+notify_tag_mode = "per_event"
+notify_events = []
+
+# 允许触发合法提权的 App/Shell UID 列表（命中的事件仍记录，但标记 suppressed = true）
+allowed_escalation_uids = []
+
+# 允许执行提权的可执行文件精确路径（如合法 Root 管理器/su）
+allowed_escalation_exes = [
+  "/system/bin/su",
+  "/debug_ramdisk/su",
+  "/data/adb/ksud",
+  "/data/adb/ksu/bin/ksud",
+  "/data/adb/magisk/magisk",
+  "/data/adb/ap/bin/apd",
+]
+
+# 允许提权的进程 comm 名列表。
+# 注意：comm 可被进程通过 prctl(PR_SET_NAME) 任意伪造，尽量优先使用上面的 uid / exe 白名单！
+allowed_escalation_comms = []
+
+# 按系统调用类型配置允许的 comm 白名单（支持 "ktls" 与 "*" 通配符）
+[allowed_syscall_comms]
+ptrace = ["crashpad_handle", "crash_dump64"]
+memfd_create = ["RenderThread", "Chrome_ChildIOT"]

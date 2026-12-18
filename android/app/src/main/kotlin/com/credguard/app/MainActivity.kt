@@ -126,7 +126,7 @@ class MainActivity : ComponentActivity() {
                                         Column {
                                             Text("CredGuard", style = MaterialTheme.typography.titleLarge)
                                             Text(
-                                                text = state.status.moduleVersion ?: "eBPF 特权监控控制端",
+                                                text = state.status.moduleVersion ?: "v0.4.0-beta.1 [D] · eBPF 特权监控控制端",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )

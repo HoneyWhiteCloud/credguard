@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "credguard"
-version = "0.4.0-alpha.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "anyhow",
  "aya",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "credguard-common"
-version = "0.4.0-alpha.3"
+version = "0.4.0-beta.1"
 
 [[package]]
 name = "crypto-common"
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "probe-bin"
-version = "0.4.0-alpha.3"
+version = "0.4.0-beta.1"
 dependencies = [
  "libc",
 ]

@@ -4,7 +4,9 @@
 
 > 名称含义：`Cred`（Linux 内核进程凭据 `struct cred`）+ `Guard`（哨兵守护），专注于检测内核态权限提升、容器/沙箱逃逸与提权后持久化篡改行为。
 
-当前版本：**`v0.4.0-alpha.3`**（`versionCode = 6`）
+当前版本：**`v0.4.0-beta.1 [D]` 多巴胺版 · Preview**（`versionCode = 7`）
+
+> 通道说明：`[D]` 对应 **多巴胺版 · Dopamine（Preview 预览通道）**，包含最新特性且基本可用，但仍处于预发布测试阶段；不建议直接用于主力环境，升级前请先备份 `/data/adb/credguard/config.toml` 与日志。
 
 ---
 
@@ -15,7 +17,7 @@ flowchart LR
     EBPF["Zero-BTF eBPF 探针 (20 Hooks)"] -->|"RingBuf (256 KiB)"| DAEMON["credguard 守护进程 (Rust / Tokio)"]
     DAEMON -->|"JSONL 审计"| LOGS["events.jsonl / baseline.json"]
     DAEMON -->|"root 显式广播 0x10000020"| APP["CredGuard App (com.credguard.app)"]
-    DAEMON -->|"150/250..800ms 回查兜底"| SHELL["com.android.shell (AID 2000)"]
+    DAEMON -->|"250/350/600/800ms 回查兜底"| SHELL["com.android.shell (AID 2000)"]
     APP -->|"su -c sh"| CLI["credguard CLI & service.sh"]
     PROBE["CredGuard 靶机 (com.credguard.probe)"] -.->|"无害 syscall / 回环 kTLS 触发"| EBPF
 ```
@@ -93,12 +95,12 @@ credguard/
 - 内核支持 `CONFIG_BPF_SYSCALL=y`、`CONFIG_KPROBES=y`、`CONFIG_TRACEPOINTS=y`
 
 ### 安装步骤
-1. 在 Root 管理器中刷入模块刷机包 `dist/credguard-v0.4.0-alpha.3.zip` 并**重启手机**。
-2. 安装控制端 `dist/credguard-app-v0.4.0-alpha.3-release.apk`。
+1. 在 Root 管理器中刷入模块刷机包 `dist/credguard-v0.4.0-beta.1.zip` 并**重启手机**。
+2. 安装控制端 `dist/credguard-app-v0.4.0-beta.1-release.apk`。
 3. 打开 **CredGuard** App：
    - 在 Root 管理器中为 `CredGuard` 授予 Root 权限；
    - 授予通知权限后，可点击 **「测试通知」** 验证从守护进程直达系统通知栏的完整链路。
-4. *(可选)* 安装 `dist/credguard-probe-v0.4.0-alpha.3-release.apk`（**CredGuard 靶机**）验收普通 App（`uid >= 10000`）的高危行为捕获与「按应用」时间线归因，验收完毕可直接卸载。
+4. *(可选)* 安装 `dist/credguard-probe-v0.4.0-beta.1-release.apk`（**CredGuard 靶机**）验收普通 App（`uid >= 10000`）的高危行为捕获与「按应用」时间线归因，验收完毕可直接卸载。
 
 ---
 
@@ -124,7 +126,7 @@ CARGO_TARGET_DIR=/tmp/credguard-target cargo test --workspace
 CARGO_TARGET_DIR=/tmp/credguard-build ./build.sh --build-probe
 ```
 
-产物位于 `dist/credguard-v0.4.0-alpha.3.zip`（如开启 `--build-probe`，会同时产出 `android/probe/src/main/jniLibs/arm64-v8a/libprobe_bin.so`）。
+产物位于 `dist/credguard-v0.4.0-beta.1.zip`（如开启 `--build-probe`，会同时产出 `android/probe/src/main/jniLibs/arm64-v8a/libprobe_bin.so`）。
 
 ### 2. 编译 Android 控制端与靶机 APK
 

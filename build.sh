@@ -7,7 +7,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODULE_DIR="$ROOT_DIR/module"
 BIN_OUT_DIR="$MODULE_DIR/bin"
 DIST_DIR="$ROOT_DIR/dist"
-VERSION="v0.4.0-alpha.3"
+VERSION="v0.4.0-beta.1"
 ZIP_PATH="$DIST_DIR/credguard-$VERSION.zip"
 
 BUILD_EBPF=1

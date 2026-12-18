@@ -1,6 +1,6 @@
 id=credguard
 name=CredGuard
-version=v0.4.0-alpha.3
-versionCode=6
+version=v0.4.0-beta.1 [D]
+versionCode=7
 author=CredGuard
-description=Lightweight eBPF privilege escalation, LKM, kTLS, and SELinux monitor daemon (pair with CredGuard Android app).
+description=Lightweight eBPF privilege escalation, LKM, kTLS, and SELinux monitor daemon — [D] Dopamine (Preview).

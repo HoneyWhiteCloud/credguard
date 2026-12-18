@@ -10,8 +10,8 @@ android {
         applicationId = "com.credguard.probe"
         minSdk = 31
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.4.0-alpha.3"
+        versionCode = 7
+        versionName = "0.4.0-beta.1"
     }
 
     buildTypes {

@@ -43,6 +43,7 @@ const DEFAULT_BPF_PATH: &str = "/data/adb/modules/credguard/bin/credguard.bpf.o"
 const DEFAULT_LOG_PATH: &str = "/data/adb/credguard/events.jsonl";
 const RATE_LIMIT_STALE_SECS: u64 = 300;
 const RATE_LIMIT_PRUNE_INTERVAL: usize = 256;
+const RELEASE_CHANNEL_BADGE: &str = "[D]";
 const MODULE_LOAD_DEDUP_SECS: u64 = 1;
 
 struct CliArgs {
@@ -271,8 +272,9 @@ async fn main() -> anyhow::Result<()> {
     integrity_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     info!(
-        "CredGuard v{} daemon started (uid={}..{}, target<= {}, shell={}, system={}, isolated={}), logging to {}",
+        "CredGuard v{} {} daemon started (uid={}..{}, target<= {}, shell={}, system={}, isolated={}), logging to {}",
         env!("CARGO_PKG_VERSION"),
+        RELEASE_CHANNEL_BADGE,
         config.uid_min,
         config.uid_max,
         config.target_uid_max,
@@ -839,7 +841,7 @@ fn parse_args() -> anyhow::Result<Option<CliArgs>> {
 
 fn print_help() {
     println!(
-        "credguard - observe-only eBPF privilege escalation monitor\n\
+        "credguard v{} {RELEASE_CHANNEL_BADGE} - observe-only eBPF privilege escalation monitor\n\
          \n\
          USAGE:\n\
            credguard [--config <path>] [--bpf <path>] [--log <path>]\n\
@@ -848,7 +850,8 @@ fn print_help() {
          DEFAULTS:\n\
            --config {DEFAULT_CONFIG_PATH}\n\
            --bpf    {DEFAULT_BPF_PATH}\n\
-           --log    {DEFAULT_LOG_PATH}"
+           --log    {DEFAULT_LOG_PATH}",
+        env!("CARGO_PKG_VERSION")
     );
 }
 

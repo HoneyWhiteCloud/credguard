@@ -52,6 +52,17 @@ object CredGuardRepository {
             cg=""
             if [ -n "${'$'}pid" ] && [ "$(cat "/proc/${'$'}pid/comm" 2>/dev/null || true)" = "credguard" ] && kill -0 "${'$'}pid" 2>/dev/null; then
               running=1
+            else
+              pid=""
+              for cand in $(pidof credguard 2>/dev/null || true); do
+                if [ "$(cat "/proc/${'$'}cand/comm" 2>/dev/null || true)" = "credguard" ] && kill -0 "${'$'}cand" 2>/dev/null; then
+                  pid="${'$'}cand"
+                  running=1
+                  break
+                fi
+              done
+            fi
+            if [ "${'$'}running" = "1" ]; then
               rss=$(awk '/^VmRSS:/{print ${'$'}2; exit}' "/proc/${'$'}pid/status" 2>/dev/null || true)
               oom=$(cat "/proc/${'$'}pid/oom_score_adj" 2>/dev/null || true)
               cg=$(awk -F: '${'$'}1=="0"{print ${'$'}3; exit}' "/proc/${'$'}pid/cgroup" 2>/dev/null || true)
@@ -264,11 +275,16 @@ object CredGuardRepository {
         }
     }
 
-    suspend fun fetchEvents(limit: Int = 200): List<EventRecord> {
-        val res = RootShell.exec(
-            "[ -f \"$EVENTS_LOG\" ] && tail -n $limit \"$EVENTS_LOG\" || true",
-            timeoutMs = 6_000L,
-        )
+    suspend fun fetchEvents(limit: Int = 1_000): List<EventRecord> {
+        val safeLimit = limit.coerceIn(100, 20_000)
+        val timeout = if (safeLimit > 2_000) 12_000L else 6_000L
+        val script = """
+            {
+              [ -f "$EVENTS_LOG_BACKUP" ] && cat "$EVENTS_LOG_BACKUP"
+              [ -f "$EVENTS_LOG" ] && cat "$EVENTS_LOG"
+            } | tail -n $safeLimit
+        """.trimIndent()
+        val res = RootShell.exec(script, timeoutMs = timeout)
         if (res.exitCode != 0) {
             error(res.stderr.ifBlank { "Event log read failed (${res.exitCode})" })
         }
@@ -279,9 +295,77 @@ object CredGuardRepository {
             .asReversed()
     }
 
-    suspend fun fetchDaemonLog(lines: Int = 120): String {
+    suspend fun fetchRootPackagesMap(): Map<Int, String> {
         val res = RootShell.exec(
-            "[ -f \"$DAEMON_LOG\" ] && tail -n $lines \"$DAEMON_LOG\" || true",
+            "awk 'NF>=2 {print \$2, \$1}' /data/system/packages.list 2>/dev/null || true",
+            timeoutMs = 5_000L,
+        )
+        if (res.exitCode != 0) return emptyMap()
+        val out = HashMap<Int, String>()
+        for (line in res.stdout.lineSequence()) {
+            val parts = line.trim().split(' ', limit = 2)
+            if (parts.size != 2) continue
+            val uid = parts[0].toIntOrNull() ?: continue
+            val pkg = parts[1].trim()
+            if (pkg.isNotEmpty()) {
+                out.putIfAbsent(uid % 100_000, pkg)
+            }
+        }
+        return out
+    }
+
+    suspend fun pruneAllowlistedHistory(allowedAppIds: Set<Int>): Int {
+        val idCsv = allowedAppIds
+            .map { it % 100_000 }
+            .filter { it >= 10_000 }
+            .distinct()
+            .joinToString(",")
+        val script = """
+            pruned=0
+            prune_one() {
+              f="${'$'}1"
+              [ -f "${'$'}f" ] || return 0
+              tmp="${'$'}f.prune.tmp"
+              before=$(wc -l < "${'$'}f" 2>/dev/null || echo 0)
+              awk -v ids="$idCsv" '
+                BEGIN {
+                  n = split(ids, arr, ",")
+                  for (i = 1; i <= n; i++) {
+                    if (arr[i] != "") allow[arr[i] + 0] = 1
+                  }
+                }
+                {
+                  if (index(${'$'}0, "\"suppressed\":true") > 0) next
+                  if (index(${'$'}0, "\"event\":\"uid_restoration\"") > 0) next
+                  if (index(${'$'}0, "\"event\":\"uid_escalation\"") > 0 && index(${'$'}0, "\"new_uid\":0") > 0 && index(${'$'}0, "\"ppid\":1") > 0 && (${'$'}0 ~ /"exe":"\/(system\/bin|vendor\/bin|odm\/bin|system_ext\/bin|apex)\//) && !(${'$'}0 ~ /(_app:|isolated_app|ephemeral_app|u:r:shell:|u:r:su:|u:r:magisk:|u:r:ksu:|\(deleted\))/)) next
+                  if (match(${'$'}0, /"old_uid":[0-9]+/)) {
+                    s = substr(${'$'}0, RSTART + 10, RLENGTH - 10) + 0
+                    app = s % 100000
+                    if (app in allow) next
+                  }
+                  print
+                }
+              ' "${'$'}f" > "${'$'}tmp"
+              after=$(wc -l < "${'$'}tmp" 2>/dev/null || echo 0)
+              mv -f "${'$'}tmp" "${'$'}f"
+              chmod 600 "${'$'}f" 2>/dev/null || true
+              pruned=$((pruned + before - after))
+            }
+            prune_one "$EVENTS_LOG"
+            prune_one "$EVENTS_LOG_BACKUP"
+            echo "${'$'}pruned"
+        """.trimIndent()
+        val res = RootShell.exec(script, timeoutMs = 10_000L)
+        if (res.exitCode != 0) {
+            error(res.stderr.ifBlank { "Prune allowlisted history failed (${res.exitCode})" })
+        }
+        return res.stdout.trim().lines().lastOrNull()?.trim()?.toIntOrNull() ?: 0
+    }
+
+    suspend fun fetchDaemonLog(lines: Int = 200): String {
+        val safeLines = lines.coerceIn(50, 5_000)
+        val res = RootShell.exec(
+            "[ -f \"$DAEMON_LOG\" ] && tail -n $safeLines \"$DAEMON_LOG\" || true",
             timeoutMs = 6_000L,
         )
         if (res.exitCode != 0) {
@@ -364,7 +448,13 @@ object CredGuardRepository {
                 m.groupValues.getOrNull(1)?.toIntOrNull()?.let { uids.add(it) }
             }
         }
-        val resolved = AppInfoResolver.resolveAll(context, uids)
+        val rootHints = buildMap {
+            putAll(runCatching { fetchRootPackagesMap() }.getOrDefault(emptyMap()))
+            for (entry in liveAuto) {
+                if (entry.packageName.isNotBlank()) put(entry.appId, entry.packageName)
+            }
+        }
+        val resolved = AppInfoResolver.resolveAll(context, uids, rootHints)
 
         val nowStr = SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US).format(Date())
         val summary = buildString {

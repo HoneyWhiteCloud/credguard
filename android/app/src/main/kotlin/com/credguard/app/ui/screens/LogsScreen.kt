@@ -32,12 +32,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -102,6 +104,7 @@ fun LogsScreen(
     onSearchChange: (String) -> Unit,
     onRefresh: () -> Unit,
     onOpenExportSheet: () -> Unit,
+    onOpenSettings: () -> Unit,
     onRequestClearEvents: () -> Unit,
     onCopyText: (String, String) -> Unit,
     onAllowUidNow: (Int) -> Unit,
@@ -274,6 +277,63 @@ fun LogsScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                             }
+                        }
+                    }
+                }
+            }
+
+            val bufferCapReached = state.logSource != LogSourceTab.DAEMON &&
+                state.events.size >= state.appPrefs.eventBufferSize
+            if (bufferCapReached) {
+                item(key = "buffer_cap_banner") {
+                    val bannerShape = RoundedCornerShape(14.dp)
+                    val bannerText = if (state.status.totalEvents > state.events.size) {
+                        stringResource(
+                            R.string.logs_buffer_cap_banner,
+                            state.events.size,
+                            state.status.totalEvents,
+                            state.appPrefs.eventBufferSize,
+                        )
+                    } else {
+                        stringResource(
+                            R.string.logs_buffer_cap_simple,
+                            state.appPrefs.eventBufferSize,
+                        )
+                    }
+                    Surface(
+                        shape = bannerShape,
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(bannerShape)
+                            .clickable(onClick = onOpenSettings),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = bannerText,
+                                style = MaterialTheme.typography.bodySmall.merge(TabularTextStyle),
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = stringResource(R.string.action_adjust),
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
                         }
                     }
                 }
@@ -664,7 +724,10 @@ private fun EventCard(
                     }
                     val subLine = buildString {
                         append(formatDateTime(ev.unixTsMs))
-                        ev.pid?.let { append(" · PID $it (${ev.comm ?: "?"}) · UID ${ev.oldUid}→${ev.newUid}") }
+                        ev.pid?.let { pid ->
+                            val tidSuffix = if (ev.tid != null && ev.tid != pid) "/TID ${ev.tid}" else ""
+                            append(" · PID $pid$tidSuffix (${ev.comm ?: "?"}) · UID ${ev.oldUid}→${ev.newUid}")
+                        }
                         if (ev.pid == null && ev.integrity != null) append(" · ${ev.integrity.path}")
                     }
                     Text(
@@ -694,6 +757,15 @@ private fun EventCard(
                     Spacer(modifier = Modifier.height(8.dp))
                     HorizontalDivider()
                     Spacer(modifier = Modifier.height(8.dp))
+                    if (ev.oldCredQuad != null && ev.newCredQuad != null) {
+                        val extra = buildString {
+                            ev.realCredUid?.let { append(" · real_uid=$it") }
+                            if (ev.credOverridden) append(" · override_creds")
+                            if (ev.tidRootOrigin) append(" · tid_root_origin")
+                        }
+                        DetailLine("creds", "${ev.oldCredQuad} → ${ev.newCredQuad}$extra")
+                    }
+                    ev.matchedRule?.let { DetailLine("rule", it) }
                     ev.proc?.cmdline?.let { DetailLine("cmdline", it) }
                     ev.proc?.ppid?.let { ppid ->
                         val parentInfo = "PID $ppid (${ev.proc.parentComm ?: "?"}) ${ev.proc.parentExe.orEmpty()} ${ev.proc.parentSelinux.orEmpty()}".trim()

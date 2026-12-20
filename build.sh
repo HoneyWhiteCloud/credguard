@@ -95,6 +95,87 @@ if [[ "$BUILD_EBPF" -eq 1 ]]; then
   cp "$EBPF_TARGET_DIR/bpfel-unknown-none/release/credguard-ebpf" \
     "$BIN_OUT_DIR/credguard.bpf.o"
   echo "    Wrote $BIN_OUT_DIR/credguard.bpf.o"
+
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$BIN_OUT_DIR/credguard.bpf.o" <<'PY'
+import struct, sys
+
+path = sys.argv[1]
+data = open(path, "rb").read()
+e_shoff, = struct.unpack_from("<Q", data, 40)
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+def shdr(i):
+    return struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize)
+shstr_off, shstr_sz = shdr(e_shstrndx)[4], shdr(e_shstrndx)[5]
+shstr = data[shstr_off:shstr_off + shstr_sz]
+def sname(off, tbl=shstr):
+    end = tbl.find(b"\x00", off)
+    return tbl[off:end].decode("utf-8", "replace")
+
+syms = []
+for i in range(e_shnum):
+    h = shdr(i)
+    if h[1] == 2:  # SHT_SYMTAB
+        str_h = shdr(h[6])
+        strtab = data[str_h[4]:str_h[4] + str_h[5]]
+        for off in range(h[4], h[4] + h[5], 24):
+            st_name, *_ = struct.unpack_from("<IBBHQQ", data, off)
+            syms.append(sname(st_name, strtab))
+
+allowed_intrinsics = {"memcpy", "memmove", "memset"}
+bad_regs = []
+bad_subcalls = []
+max_probe_stack = 0
+max_text_stack = 0
+
+for i in range(e_shnum):
+    sh_name, sh_type, sh_flags, _, sh_offset, sh_size, *_ = shdr(i)
+    name = sname(sh_name)
+    if sh_type == 9:  # SHT_REL
+        for off in range(sh_offset, sh_offset + sh_size, 16):
+            r_offset, r_info = struct.unpack_from("<QQ", data, off)
+            if (r_info & 0xFFFFFFFF) == 10:  # R_BPF_64_32 BPF-to-BPF call
+                sym_idx = r_info >> 32
+                sym = syms[sym_idx] if sym_idx < len(syms) else f"#{sym_idx}"
+                if sym not in allowed_intrinsics:
+                    bad_subcalls.append((name, r_offset // 8, sym))
+        continue
+    if not (sh_flags & 0x4) or sh_size == 0:
+        continue
+    sec_stack = 0
+    for j in range(sh_size // 8):
+        op, regs, off, imm = struct.unpack_from("<BBhi", data, sh_offset + j * 8)
+        dst = regs & 0xF
+        src = (regs >> 4) & 0xF
+        if dst >= 11 or src >= 11:
+            bad_regs.append((name, j, dst, src))
+        if (dst == 10 or src == 10) and off < 0 and (-off) > sec_stack:
+            sec_stack = -off
+    if name == ".text":
+        max_text_stack = max(max_text_stack, sec_stack)
+    else:
+        max_probe_stack = max(max_probe_stack, sec_stack)
+
+total_stack = max_probe_stack + max_text_stack
+if bad_regs or bad_subcalls or max_text_stack > 0 or total_stack > 448:
+    print(f"ERROR: BPF bytecode verification gate failed for {path}:", file=sys.stderr)
+    print(
+        f"  invalid_regs(>=r11)={len(bad_regs)} user_subcalls={len(bad_subcalls)} "
+        f"probe_stack={max_probe_stack}B text_stack={max_text_stack}B",
+        file=sys.stderr,
+    )
+    if bad_regs:
+        print(f"  sample invalid regs: {bad_regs[:5]}", file=sys.stderr)
+    if bad_subcalls:
+        print(f"  disallowed subcalls: {bad_subcalls[:5]}", file=sys.stderr)
+    sys.exit(1)
+
+print(
+    f"    Verified BPF bytecode: 0 invalid regs, 0 user subcalls, "
+    f"max stack <= {total_stack}B (probe={max_probe_stack}B + text={max_text_stack}B)"
+)
+PY
+  fi
 fi
 
 build_rust_package() {

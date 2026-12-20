@@ -32,26 +32,52 @@ pub struct ProcSnapshot {
 }
 
 impl ProcSnapshot {
-    /// Captures `/proc/<pid>` metadata with optional parent-process, open-FD, and SELinux context forensics.
+    /// Captures `/proc/<pid>` (and thread-specific `/proc/<pid>/task/<tid>`) metadata
+    /// with optional parent-process, open-FD, and SELinux context forensics.
     pub fn capture_with(
         pid: u32,
+        tid: u32,
         include_parent: bool,
         include_fds: bool,
         include_selinux: bool,
     ) -> Self {
         let base = PathBuf::from(format!("/proc/{pid}"));
-        if !base.exists() {
+        let task_base = if tid > 0 && tid != pid {
+            let candidate = base.join("task").join(tid.to_string());
+            if candidate.exists() {
+                candidate
+            } else {
+                base.clone()
+            }
+        } else {
+            base.clone()
+        };
+        if !base.exists() && !task_base.exists() {
             return Self::default();
         }
 
         let cmdline = read_cmdline(&base);
         let exe = read_exe(&base);
         let selinux = if include_selinux {
-            read_selinux(&base)
+            read_selinux(&task_base).or_else(|| {
+                if task_base != base {
+                    read_selinux(&base)
+                } else {
+                    None
+                }
+            })
         } else {
             None
         };
-        let (ppid, status_uid) = read_status_fields(&base);
+        let (ppid, status_uid) = {
+            let (t_ppid, t_uid) = read_status_fields(&task_base);
+            if task_base != base && (t_ppid.is_none() || t_uid.is_none()) {
+                let (p_ppid, p_uid) = read_status_fields(&base);
+                (t_ppid.or(p_ppid), t_uid.or(p_uid))
+            } else {
+                (t_ppid, t_uid)
+            }
+        };
 
         let (parent_comm, parent_exe, parent_selinux) = if include_parent {
             if let Some(parent_pid) = ppid.filter(|&p| p > 0) {

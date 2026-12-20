@@ -38,6 +38,7 @@ val ALL_SYSCALLS = listOf(
 val ALL_NOTIFY_EVENTS = listOf(
     "uid_escalation",
     "commit_creds_escalation",
+    "uid_restoration",
     "module_load",
     "selinux_write_enforce",
     "selinux_permissive_initial",
@@ -144,6 +145,8 @@ data class CredGuardConfig(
     val autoAllowSelfAndManagers: Boolean = true,
     val autoAllowRootGrantedApps: Boolean = true,
     val enhancedMode: Boolean = false,
+    val emitUidRestoration: Boolean = true,
+    val suppressionRulesRawJson: String? = null,
     val language: String = "auto",
     val allowedEscalationUids: List<Int> = emptyList(),
     val allowedEscalationExes: List<String> = DEFAULT_ALLOWED_EXES,
@@ -183,6 +186,12 @@ data class CredGuardConfig(
         put("auto_allow_self_and_managers", autoAllowSelfAndManagers)
         put("auto_allow_root_granted_apps", autoAllowRootGrantedApps)
         put("enhanced_mode", enhancedMode)
+        put("emit_uid_restoration", emitUidRestoration)
+        if (suppressionRulesRawJson != null) {
+            runCatching { JSONArray(suppressionRulesRawJson) }.getOrNull()?.let {
+                put("suppression_rules", it)
+            }
+        }
         put("language", language)
         put("allowed_escalation_uids", JSONArray(allowedEscalationUids))
         put("allowed_escalation_exes", JSONArray(allowedEscalationExes))
@@ -243,6 +252,8 @@ data class CredGuardConfig(
                 autoAllowSelfAndManagers = obj.optBoolean("auto_allow_self_and_managers", def.autoAllowSelfAndManagers),
                 autoAllowRootGrantedApps = obj.optBoolean("auto_allow_root_granted_apps", def.autoAllowRootGrantedApps),
                 enhancedMode = obj.optBoolean("enhanced_mode", def.enhancedMode),
+                emitUidRestoration = obj.optBoolean("emit_uid_restoration", def.emitUidRestoration),
+                suppressionRulesRawJson = obj.optJSONArray("suppression_rules")?.toString(),
                 language = obj.optStringOrNull("language") ?: def.language,
                 allowedEscalationUids = obj.optJSONArray("allowed_escalation_uids")?.toIntList() ?: def.allowedEscalationUids,
                 allowedEscalationExes = obj.optJSONArray("allowed_escalation_exes")?.toStringList() ?: def.allowedEscalationExes,
@@ -376,6 +387,7 @@ fun allowSourceLabelRes(source: String?): Int = when (source) {
     "magisk_allowlist" -> R.string.allow_src_magisk
     "apatch_allowlist" -> R.string.allow_src_apatch
     "manual_whitelist" -> R.string.allow_src_manual
+    "cred_restoration_policy" -> R.string.allow_src_restoration_policy
     "trusted_session", "self_daemon" -> R.string.allow_src_session
     else -> R.string.badge_suppressed
 }
@@ -442,10 +454,16 @@ data class EventRecord(
     val tid: Int? = null,
     val oldUid: Int? = null,
     val newUid: Int? = null,
+    val oldCredQuad: String? = null,
+    val newCredQuad: String? = null,
+    val realCredUid: Int? = null,
+    val credOverridden: Boolean = false,
+    val tidRootOrigin: Boolean = false,
     val gid: Int? = null,
     val comm: String? = null,
     val suppressed: Boolean = false,
     val allowSource: String? = null,
+    val matchedRule: String? = null,
     val suppressedRepeats: Long? = null,
     val selinuxEnforce: Int? = null,
     val integrity: IntegrityViolation? = null,
@@ -480,6 +498,8 @@ data class EventRecord(
                         actualSha256 = it.optString("actual_sha256", ""),
                     )
                 }
+                val oldCredQuad = obj.optJSONObject("old_cred")?.formatCredQuad()
+                val newCredQuad = obj.optJSONObject("new_cred")?.formatCredQuad()
                 EventRecord(
                     unixTsMs = obj.optLong("unix_ts_ms", 0L),
                     ktimeNs = obj.optLongOrNull("ktime_ns"),
@@ -490,10 +510,16 @@ data class EventRecord(
                     tid = obj.optIntOrNull("tid"),
                     oldUid = obj.optIntOrNull("old_uid"),
                     newUid = obj.optIntOrNull("new_uid"),
+                    oldCredQuad = oldCredQuad,
+                    newCredQuad = newCredQuad,
+                    realCredUid = obj.optIntOrNull("real_cred_uid"),
+                    credOverridden = obj.optBoolean("cred_overridden", false),
+                    tidRootOrigin = obj.optBoolean("tid_root_origin", false),
                     gid = obj.optIntOrNull("gid"),
                     comm = obj.optStringOrNull("comm"),
                     suppressed = obj.optBoolean("suppressed", false),
                     allowSource = obj.optStringOrNull("allow_source"),
+                    matchedRule = obj.optStringOrNull("matched_rule"),
                     suppressedRepeats = obj.optLongOrNull("suppressed_repeats"),
                     selinuxEnforce = obj.optIntOrNull("selinux_enforce"),
                     integrity = integrity,
@@ -515,6 +541,11 @@ private fun JSONObject.optIntOrNull(key: String): Int? =
 
 private fun JSONObject.optLongOrNull(key: String): Long? =
     if (!has(key) || isNull(key)) null else optLong(key)
+
+private fun JSONObject.formatCredQuad(): String? {
+    if (!has("uid") || !has("euid") || !has("suid") || !has("fsuid")) return null
+    return "r=${optInt("uid")} e=${optInt("euid")} s=${optInt("suid")} fs=${optInt("fsuid")}"
+}
 
 private fun JSONArray.toStringList(): List<String> = List(length()) { optString(it) }
 

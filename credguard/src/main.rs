@@ -1,3 +1,4 @@
+mod btf;
 mod config;
 mod integrity;
 mod logger;
@@ -23,8 +24,13 @@ use aya::{
     Ebpf,
 };
 use credguard_common::{
-    Event, EventKind, CFG_FLAG_WATCH_ISOLATED, CFG_FLAG_WATCH_SHELL, CFG_FLAG_WATCH_SYSTEM,
-    CFG_IDX_FLAGS, CFG_IDX_TARGET_UID_MAX, CFG_IDX_UID_MAX, CFG_IDX_UID_MIN, MAX_COMM_LEN,
+    CredUidQuad, Event, EventKind, CFG_FLAG_CAP_OFF_VALID, CFG_FLAG_EMIT_RESTORATION,
+    CFG_FLAG_OFFSETS_VALID, CFG_FLAG_WATCH_ISOLATED, CFG_FLAG_WATCH_SHELL, CFG_FLAG_WATCH_SYSTEM,
+    CFG_IDX_CRED_CAP_PERM_OFF, CFG_IDX_CRED_EUID_OFF, CFG_IDX_CRED_FSUID_OFF, CFG_IDX_CRED_GID_OFF,
+    CFG_IDX_CRED_SUID_OFF, CFG_IDX_CRED_UID_OFF, CFG_IDX_DAEMON_TGID, CFG_IDX_FLAGS,
+    CFG_IDX_TARGET_UID_MAX, CFG_IDX_TASK_CRED_OFF, CFG_IDX_TASK_REAL_CRED_OFF, CFG_IDX_UID_MAX,
+    CFG_IDX_UID_MIN, CRED_FLAG_FULL_QUAD_VALID, CRED_FLAG_REAL_CRED_DIFFERED,
+    CRED_FLAG_TID_ROOT_ORIGIN, MAX_COMM_LEN,
 };
 use log::{error, info, warn};
 use serde::Serialize;
@@ -32,6 +38,7 @@ use tokio::io::{unix::AsyncFd, Interest};
 use tokio::signal::unix::{signal, SignalKind};
 
 use crate::{
+    btf::{KernelOffsets, VMLINUX_BTF_PATH},
     config::Config,
     integrity::{IntegrityMonitor, IntegrityViolation},
     logger::JsonlLogger,
@@ -109,6 +116,25 @@ impl LocaleKind {
 }
 
 #[derive(Debug, Serialize)]
+struct CredQuadRecord {
+    uid: u32,
+    euid: u32,
+    suid: u32,
+    fsuid: u32,
+}
+
+impl From<CredUidQuad> for CredQuadRecord {
+    fn from(q: CredUidQuad) -> Self {
+        Self {
+            uid: q.uid,
+            euid: q.euid,
+            suid: q.suid,
+            fsuid: q.fsuid,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 struct LogRecord {
     unix_ts_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -126,12 +152,24 @@ struct LogRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     new_uid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    old_cred: Option<CredQuadRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_cred: Option<CredQuadRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    real_cred_uid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cred_overridden: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tid_root_origin: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     gid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     comm: Option<String>,
     suppressed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     allow_source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matched_rule: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     suppressed_repeats: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,7 +217,33 @@ impl RateLimiter {
                 skipped_since_last: 0,
             };
         }
+        self.check_inner(kind, pid, uid, comm, now)
+    }
 
+    fn check_forced_window(
+        &mut self,
+        kind: EventKind,
+        pid: u32,
+        uid: u32,
+        comm: [u8; MAX_COMM_LEN],
+        now: Instant,
+    ) -> RateLimitOutcome {
+        if self.window.is_zero() {
+            return RateLimitOutcome::Emit {
+                skipped_since_last: 0,
+            };
+        }
+        self.check_inner(kind, pid, uid, comm, now)
+    }
+
+    fn check_inner(
+        &mut self,
+        kind: EventKind,
+        pid: u32,
+        uid: u32,
+        comm: [u8; MAX_COMM_LEN],
+        now: Instant,
+    ) -> RateLimitOutcome {
         self.checks = self.checks.wrapping_add(1);
         if self.checks.is_multiple_of(RATE_LIMIT_PRUNE_INTERVAL) {
             self.prune(now);
@@ -316,7 +380,8 @@ async fn main() -> anyhow::Result<()> {
     let mut bpf = Ebpf::load_file(&args.bpf)
         .with_context(|| format!("failed to load eBPF object {}", args.bpf.display()))?;
 
-    configure_bpf_flags(&mut bpf, &config)?;
+    let kernel_offsets = KernelOffsets::resolve(&mut bpf);
+    configure_bpf_flags(&mut bpf, &config, kernel_offsets.as_ref())?;
     let selinux_kprobe_attached = attach_probes(&mut bpf, &config)?;
 
     let ring_map = bpf
@@ -414,7 +479,11 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn configure_bpf_flags(bpf: &mut Ebpf, config: &Config) -> anyhow::Result<()> {
+fn configure_bpf_flags(
+    bpf: &mut Ebpf,
+    config: &Config,
+    offsets: Option<&KernelOffsets>,
+) -> anyhow::Result<()> {
     let mut flags = 0u32;
     if config.watch_shell_uid {
         flags |= CFG_FLAG_WATCH_SHELL;
@@ -424,6 +493,15 @@ fn configure_bpf_flags(bpf: &mut Ebpf, config: &Config) -> anyhow::Result<()> {
     }
     if config.watch_isolated_uid {
         flags |= CFG_FLAG_WATCH_ISOLATED;
+    }
+    if config.emit_uid_restoration {
+        flags |= CFG_FLAG_EMIT_RESTORATION;
+    }
+    if let Some(off) = offsets {
+        flags |= CFG_FLAG_OFFSETS_VALID;
+        if off.cred_cap_permitted.is_some() {
+            flags |= CFG_FLAG_CAP_OFF_VALID;
+        }
     }
 
     let mut cfg_map: Array<_, u32> = Array::try_from(
@@ -443,6 +521,40 @@ fn configure_bpf_flags(bpf: &mut Ebpf, config: &Config) -> anyhow::Result<()> {
     cfg_map
         .set(CFG_IDX_TARGET_UID_MAX, &config.target_uid_max, 0)
         .context("failed to write CONFIG[target_uid_max]")?;
+    cfg_map
+        .set(CFG_IDX_DAEMON_TGID, &std::process::id(), 0)
+        .context("failed to write CONFIG[daemon_tgid]")?;
+
+    if let Some(off) = offsets {
+        cfg_map
+            .set(CFG_IDX_CRED_UID_OFF, &off.cred_uid, 0)
+            .context("failed to write CONFIG[cred_uid_off]")?;
+        cfg_map
+            .set(CFG_IDX_CRED_GID_OFF, &off.cred_gid, 0)
+            .context("failed to write CONFIG[cred_gid_off]")?;
+        cfg_map
+            .set(CFG_IDX_CRED_SUID_OFF, &off.cred_suid, 0)
+            .context("failed to write CONFIG[cred_suid_off]")?;
+        cfg_map
+            .set(CFG_IDX_CRED_EUID_OFF, &off.cred_euid, 0)
+            .context("failed to write CONFIG[cred_euid_off]")?;
+        cfg_map
+            .set(CFG_IDX_CRED_FSUID_OFF, &off.cred_fsuid, 0)
+            .context("failed to write CONFIG[cred_fsuid_off]")?;
+        cfg_map
+            .set(
+                CFG_IDX_CRED_CAP_PERM_OFF,
+                &off.cred_cap_permitted.unwrap_or(0),
+                0,
+            )
+            .context("failed to write CONFIG[cred_cap_perm_off]")?;
+        cfg_map
+            .set(CFG_IDX_TASK_REAL_CRED_OFF, &off.task_real_cred, 0)
+            .context("failed to write CONFIG[task_real_cred_off]")?;
+        cfg_map
+            .set(CFG_IDX_TASK_CRED_OFF, &off.task_cred, 0)
+            .context("failed to write CONFIG[task_cred_off]")?;
+    }
     Ok(())
 }
 
@@ -521,7 +633,7 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
         ctx.module_load_dedup.insert(event.pid, now);
     }
 
-    let skipped = match ctx
+    let mut skipped = match ctx
         .rate_limiter
         .check(kind, event.pid, event.old_uid, event.comm, now)
     {
@@ -534,15 +646,22 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
         kind,
         EventKind::UidEscalation
             | EventKind::CommitCreds
+            | EventKind::UidRestoration
             | EventKind::ModuleLoad
             | EventKind::SelinuxWriteEnforce
             | EventKind::PrivilegedExec
             | EventKind::KtlsAttach
     );
     let include_fds = kind == EventKind::ModuleLoad;
-    let include_selinux = kind.is_critical() || ctx.config.enhanced_mode;
-    let snapshot =
-        ProcSnapshot::capture_with(event.pid, include_parent, include_fds, include_selinux);
+    let include_selinux =
+        kind.is_critical() || kind == EventKind::UidRestoration || ctx.config.enhanced_mode;
+    let snapshot = ProcSnapshot::capture_with(
+        event.pid,
+        event.tid,
+        include_parent,
+        include_fds,
+        include_selinux,
+    );
 
     if ctx.sessions.is_daemon_or_child(event.pid, snapshot.ppid) {
         return;
@@ -555,6 +674,7 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
     let mut reason = None;
     let mut selinux_enforce = None;
     let mut allow_source: Option<&'static str> = None;
+    let mut matched_rule: Option<String> = None;
 
     match kind {
         EventKind::PrivilegedExec => {
@@ -599,14 +719,50 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
         _ => {}
     }
 
+    let trusted_src = ctx.trusted.check_uid(event.old_uid).or_else(|| {
+        if matches!(kind, EventKind::UidEscalation | EventKind::CommitCreds) {
+            ctx.trusted.observe_kernel_verified_manager(
+                event.old_uid,
+                snapshot.exe.as_deref(),
+                snapshot.cmdline.as_deref(),
+                snapshot.selinux.as_deref(),
+            )
+        } else {
+            None
+        }
+    });
+
+    // Silently ignore CredGuard control app's own routine polling & su commands so opening or
+    // refreshing the UI never floods `events.jsonl`.
+    if trusted_src == Some("self_app") {
+        if matches!(kind, EventKind::UidEscalation | EventKind::CommitCreds) {
+            ctx.sessions.mark_allowed(event.pid, "self_app", now);
+        }
+        return;
+    }
+
     if allow_source.is_none() {
-        if ctx
+        if let Some(rule) = ctx.config.match_suppression_rule(kind, &snapshot) {
+            if rule.drop_silently {
+                return;
+            }
+            allow_source = Some("cred_restoration_policy");
+            matched_rule = Some(rule.name.clone());
+        } else if matches!(kind, EventKind::UidEscalation | EventKind::CommitCreds) {
+            allow_source = trusted_src.or_else(|| {
+                ctx.config
+                    .is_allowed(kind, event.old_uid, &comm, snapshot.exe.as_deref())
+                    .then_some("manual_whitelist")
+            });
+        } else if kind.syscall_name().is_some()
+            && matches!(trusted_src, Some("root_manager" | "dynamic_manager"))
+        {
+            allow_source = trusted_src;
+        } else if ctx
             .config
             .is_allowed(kind, event.old_uid, &comm, snapshot.exe.as_deref())
         {
             allow_source = Some("manual_whitelist");
-        } else if matches!(kind, EventKind::UidEscalation | EventKind::CommitCreds) {
-            allow_source = ctx.trusted.check_uid(event.old_uid);
         }
     }
 
@@ -614,6 +770,20 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
     if suppressed && matches!(kind, EventKind::UidEscalation | EventKind::CommitCreds) {
         if let Some(src) = allow_source {
             ctx.sessions.mark_allowed(event.pid, src, now);
+        }
+    }
+
+    // Rate-limit bursts of already-suppressed allowlisted escalations (e.g. Root Manager spawning
+    // 10+ libksud.so helpers on open), while unsuppressed escalations still bypass rate limiting.
+    if suppressed && kind.bypass_rate_limit() {
+        match ctx
+            .rate_limiter
+            .check_forced_window(kind, event.pid, event.old_uid, event.comm, now)
+        {
+            RateLimitOutcome::Drop => return,
+            RateLimitOutcome::Emit { skipped_since_last } => {
+                skipped = skipped.saturating_add(skipped_since_last);
+            }
         }
     }
 
@@ -646,6 +816,10 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
             .notify(kind.as_str(), severity, title, body, meta);
     }
 
+    let has_full_quad = (event.cred_flags & CRED_FLAG_FULL_QUAD_VALID) != 0;
+    let cred_overridden = (event.cred_flags & CRED_FLAG_REAL_CRED_DIFFERED) != 0;
+    let tid_root_origin = (event.cred_flags & CRED_FLAG_TID_ROOT_ORIGIN) != 0;
+
     let record = LogRecord {
         unix_ts_ms: unix_ts_ms(),
         ktime_ns: Some(event.ts_ns),
@@ -656,10 +830,16 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
         tid: Some(event.tid),
         old_uid: Some(event.old_uid),
         new_uid: Some(event.new_uid),
+        old_cred: has_full_quad.then(|| event.old_cred.into()),
+        new_cred: has_full_quad.then(|| event.new_cred.into()),
+        real_cred_uid: has_full_quad.then_some(event.real_cred_uid),
+        cred_overridden: cred_overridden.then_some(true),
+        tid_root_origin: tid_root_origin.then_some(true),
         gid: Some(event.gid),
         comm: Some(comm),
         suppressed,
         allow_source,
+        matched_rule,
         suppressed_repeats: (skipped > 0).then_some(skipped),
         selinux_enforce,
         integrity: None,
@@ -836,10 +1016,16 @@ fn log_selinux_transition(
         tid: None,
         old_uid: None,
         new_uid: None,
+        old_cred: None,
+        new_cred: None,
+        real_cred_uid: None,
+        cred_overridden: None,
+        tid_root_origin: None,
         gid: None,
         comm: None,
         suppressed: false,
         allow_source: None,
+        matched_rule: None,
         suppressed_repeats: None,
         selinux_enforce: None,
         integrity: None,
@@ -902,10 +1088,16 @@ fn log_integrity_violation(
         tid: None,
         old_uid: None,
         new_uid: None,
+        old_cred: None,
+        new_cred: None,
+        real_cred_uid: None,
+        cred_overridden: None,
+        tid_root_origin: None,
         gid: None,
         comm: None,
         suppressed: false,
         allow_source: None,
+        matched_rule: None,
         suppressed_repeats: None,
         selinux_enforce: None,
         integrity: Some(violation),
@@ -921,7 +1113,7 @@ fn attach_probes(bpf: &mut Ebpf, config: &Config) -> anyhow::Result<bool> {
     attach_tracepoint(bpf, "sched_process_exec", "sched", "sched_process_exec")?;
     attach_tracepoint(bpf, "sched_process_exit", "sched", "sched_process_exit")?;
 
-    try_attach_kprobe(bpf, "kret_commit_creds", "commit_creds", "kretprobe");
+    try_attach_kprobe(bpf, "kp_commit_creds", "commit_creds", "kprobe");
 
     if config.effective_watch_raw_sys_exit() {
         if let Err(err) = attach_tracepoint(bpf, "sys_exit_all", "raw_syscalls", "sys_exit") {
@@ -1143,8 +1335,20 @@ fn print_env_report() {
     println!("tracefs: {tracefs}");
     println!(
         "btf (/sys/kernel/btf/vmlinux): {}",
-        Path::new("/sys/kernel/btf/vmlinux").exists()
+        Path::new(VMLINUX_BTF_PATH).exists()
     );
+    match KernelOffsets::from_btf_path(Path::new(VMLINUX_BTF_PATH)) {
+        Ok(off) => println!(
+            "btf_offsets: ok (cred.uid=+{}, cred.suid=+{}, cred.euid=+{}, cred.fsuid=+{}, task.real_cred=+{}, task.cred=+{})",
+            off.cred_uid,
+            off.cred_suid,
+            off.cred_euid,
+            off.cred_fsuid,
+            off.task_real_cred,
+            off.task_cred
+        ),
+        Err(err) => println!("btf_offsets: unavailable ({err})"),
+    }
     let lsm = fs::read_to_string("/sys/kernel/security/lsm")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|e| format!("unreadable ({e})"));

@@ -8,6 +8,12 @@
     <string name="tab_policy">策略</string>
     <string name="tab_logs">日誌</string>
     <string name="action_refresh">重新整理狀態</string>
+    <string name="action_settings">設定</string>
+    <string name="action_back">返回</string>
+    <string name="action_apply">套用</string>
+    <string name="action_adjust">調整</string>
+    <string name="action_copy_link">複製連結</string>
+    <string name="action_open_external">在瀏覽器中開啟</string>
     <string name="action_language">語言</string>
     <string name="lang_system">跟隨系統</string>
     <string name="unsaved_changes_hint">有未儲存的設定變更</string>
@@ -136,9 +142,9 @@
     <string name="section_whitelist_title">白名單與自動放行</string>
     <string name="section_whitelist_subtitle">命中後仍保留 JSONL 稽核記錄，但標記為 suppressed=true 且不彈告警通知</string>
     <string name="switch_auto_self_mgr_title">自動放行本體與 Root 管理器</string>
-    <string name="switch_auto_self_mgr_desc">自動識別 CredGuard 本體、主流 Root 管理器、Magisk 隱藏管理器，以及 BakaSU / SukiSU 動態管理器（基於 APK v2 簽章憑證校驗）</string>
+    <string name="switch_auto_self_mgr_desc">自動識別 CredGuard 本體、主流 Root 管理器、Magisk 隱藏管理器，以及 KernelSU / ReSukiSU / BakaSU / SukiSU 動態管理器（基於 APK v2 簽章憑證與核心態校驗）</string>
     <string name="switch_auto_root_apps_title">自動放行管理器已授權的 Root 應用</string>
-    <string name="switch_auto_root_apps_desc">同步 KernelSU / BakaSU (.allowlist)、Magisk (magisk.db) 與 APatch (package_config) 中已授予 Root 權限的應用</string>
+    <string name="switch_auto_root_apps_desc">同步 KernelSU / ReSukiSU / BakaSU (.allowlist)、Magisk (magisk.db) 與 APatch (package_config) 中已授予 Root 權限的應用</string>
     <string name="auto_allowed_preview_title">檢視已自動識別的可信應用 (%1$d)</string>
     <string name="auto_allowed_empty">尚未取得自動識別清單，請點擊右上角重新整理。</string>
     <string name="label_manual_uid_whitelist">手動提權白名單應用 (%1$d)</string>
@@ -205,6 +211,8 @@
     <string name="action_copy">複製</string>
     <string name="action_clear">清空</string>
     <string name="logs_empty">目前篩選條件下尚無事件記錄。</string>
+    <string name="logs_buffer_cap_banner">目前已載入最近 %1$d / %2$d 筆記錄（快取上限 %3$d）。點擊前往設定調大。</string>
+    <string name="logs_buffer_cap_simple">已達目前記錄快取上限（%1$d 筆）。點擊前往設定調大。</string>
     <string name="daemon_log_empty">daemon.log 尚無內容</string>
     <string name="badge_critical_count">%1$d 高危</string>
     <string name="badge_suppressed">已放行</string>
@@ -235,6 +243,7 @@
     <string name="allow_src_magisk">自動 · Magisk 授權</string>
     <string name="allow_src_apatch">自動 · APatch 授權</string>
     <string name="allow_src_manual">手動白名單</string>
+    <string name="allow_src_restoration_policy">策略 · 權限恢復</string>
     <string name="allow_src_session">可信工作階段</string>
 
     <!-- App Info Resolver -->
@@ -296,4 +305,57 @@
     <string name="msg_export_saved">日誌已儲存（%1$s）</string>
     <string name="msg_export_failed">匯出失敗: %1$s</string>
     <string name="msg_operation_failed">操作失敗</string>
+    <string name="msg_pruning_history">正在清理已放行的歷史記錄…</string>
+    <string name="msg_history_pruned">已清理 %1$d 筆已放行/白名單歷史記錄</string>
+    <string name="msg_no_browser_copied">找不到可用瀏覽器，已將連結複製至剪貼簿</string>
+
+    <!-- Settings Screen -->
+    <string name="settings_title">設定</string>
+    <string name="settings_section_logs_title">日誌與記錄快取</string>
+    <string name="settings_section_logs_subtitle">調整 App 一次載入的事件快取容量、服務日誌行數與歷史白名單歸檔</string>
+    <string name="settings_buffer_label">事件記錄快取區大小</string>
+    <string name="settings_buffer_status">已載入 %1$d / %2$d 筆（磁碟累計約 %3$d 筆）</string>
+    <string name="settings_buffer_custom_label">自訂快取筆數（%1$d–%2$d）</string>
+    <string name="settings_buffer_hint">自動跨 events.jsonl.1 與 events.jsonl 連續讀取；數值越大載入與篩選記憶體佔用略增。</string>
+    <string name="settings_daemon_lines_label">服務日誌 (daemon.log) 讀取行數</string>
+    <string name="settings_default_hide_suppressed_title">預設隱藏已放行事件</string>
+    <string name="settings_default_hide_suppressed_desc">開啟日誌頁時預設折疊白名單放行記錄，聚焦未放行告警</string>
+    <string name="settings_reconcile_history_title">歷史記錄白名單回溯校正</string>
+    <string name="settings_reconcile_history_desc">自動將升級前遺留的、但目前已屬於可信管理器/白名單的歷史告警歸類為已放行</string>
+    <string name="settings_btn_prune_history">清理磁碟中已放行的歷史告警</string>
+    <string name="settings_prune_history_hint">從 events.jsonl 中移除已放行及現屬白名單的歷史記錄，完整保留未放行的真實高危告警。</string>
+    <string name="settings_section_appearance_title">外觀與互動</string>
+    <string name="settings_section_appearance_subtitle">介面語言、啟動動畫與切回前景時的重新整理行為</string>
+    <string name="settings_splash_anim_title">啟動圖示動畫</string>
+    <string name="settings_splash_anim_desc">啟動 App 時播放簡潔的盾牌圖示開屏過渡動畫</string>
+    <string name="settings_auto_refresh_title">返回前景自動重新整理日誌</string>
+    <string name="settings_auto_refresh_desc">從其他應用切換回 CredGuard 時自動拉取最新事件記錄</string>
+    <string name="settings_section_about_title">專案與開源資訊</string>
+    <string name="settings_section_about_subtitle">GitHub 儲存庫、發佈通道、貢獻者與零聯網聲明</string>
+    <string name="settings_about_card_desc">GitHub · 貢獻者 · GPL-3.0 開源授權</string>
+
+    <!-- Project & Contributors Screen -->
+    <string name="project_about_title">專案與貢獻者</string>
+    <string name="project_tagline">面向 Android 的 Zero-BTF eBPF 權限提升、核心模組、SELinux 竄改與系統完整性本機守護哨兵。</string>
+    <string name="project_badge_zero_net">零聯網權限</string>
+    <string name="project_section_github_title">GitHub 儲存庫</string>
+    <string name="project_section_github_subtitle">原始碼儲存庫、Neuro-Channel 發佈、問題回報與自動化建置</string>
+    <string name="project_link_repo_title">原始碼儲存庫</string>
+    <string name="project_link_releases_title">版本發佈 (Neuro-Channel)</string>
+    <string name="project_link_issues_title">問題回報與診斷提交</string>
+    <string name="project_link_actions_title">GitHub Actions 與建置溯源</string>
+    <string name="project_section_contributors_title">維護者與貢獻者</string>
+    <string name="project_section_contributors_subtitle">驅動 CredGuard 持續演進的作者與開源社群</string>
+    <string name="project_role_creator_maintainer">專案發起人與核心維護者</string>
+    <string name="project_contributors_all_title">檢視 GitHub 全部貢獻者</string>
+    <string name="project_contributors_all_desc">在 GitHub 瀏覽完整提交記錄與貢獻者名單</string>
+    <string name="project_pr_title">參與貢獻 (Pull Requests)</string>
+    <string name="project_pr_desc">歡迎提交缺陷修復、多語言翻譯或裝置相容補丁</string>
+    <string name="project_section_credits_title">上游生態與致謝</string>
+    <string name="project_section_credits_subtitle">基於純 Rust eBPF 工具鏈與 Android Root 開源生態</string>
+    <string name="project_credit_aya_desc">純 Rust 編寫的 eBPF 核心態與使用者態載入框架</string>
+    <string name="project_credit_root_desc">Root 管理器白名單、動態管理器簽章校驗與模組掛載規範</string>
+    <string name="project_credit_compose_desc">純本機 Material 3 宣告式介面框架</string>
+    <string name="project_privacy_title">零聯網本機隱私承諾</string>
+    <string name="project_privacy_body">CredGuard 不申請 android.permission.INTERNET 權限，絕不主動發起任何網路請求。點擊上述連結僅透過系統 Intent 移交外部瀏覽器開啟。</string>
 </resources>

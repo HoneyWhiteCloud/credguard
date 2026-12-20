@@ -12,6 +12,111 @@ use serde::{Deserialize, Serialize};
 
 use crate::procfs::ProcSnapshot;
 
+const HARD_EXCLUDED_SELINUX_TOKENS: &[&str] = &[
+    "_app:",
+    "isolated_app",
+    "ephemeral_app",
+    "u:r:shell:",
+    "u:r:su:",
+    "u:r:magisk:",
+    "u:r:ksu:",
+];
+
+/// Multi-dimensional suppression rule requiring simultaneous binding across event kind,
+/// read-only executable path, SELinux domain, and parent lineage (never `comm`-only).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SuppressionRule {
+    pub name: String,
+    pub events: Vec<String>,
+    pub exe_prefixes: Vec<String>,
+    pub selinux_prefixes: Vec<String>,
+    pub selinux_exclude: Vec<String>,
+    pub allowed_ppids: Vec<u32>,
+    pub parent_exe_prefixes: Vec<String>,
+    pub drop_silently: bool,
+}
+
+impl SuppressionRule {
+    /// Default hardened policy for init-spawned read-only system/vendor daemons performing
+    /// verified `uid_restoration` transitions.
+    pub fn default_rules() -> Vec<Self> {
+        vec![Self {
+            name: "protected_daemon_uid_restoration".to_string(),
+            events: vec!["uid_restoration".to_string()],
+            exe_prefixes: vec![
+                "/system/bin/".to_string(),
+                "/vendor/bin/".to_string(),
+                "/odm/bin/".to_string(),
+                "/system_ext/bin/".to_string(),
+                "/apex/".to_string(),
+            ],
+            selinux_prefixes: vec!["u:r:".to_string()],
+            selinux_exclude: HARD_EXCLUDED_SELINUX_TOKENS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            allowed_ppids: vec![1],
+            parent_exe_prefixes: vec!["/system/bin/init".to_string()],
+            drop_silently: false,
+        }]
+    }
+
+    /// Ensures every rule binds all 4 dimensions (`events`, `exe_prefixes`, `selinux_prefixes`,
+    /// and parent lineage) so single-attribute spoofing is impossible.
+    pub fn is_valid(&self) -> bool {
+        !self.events.is_empty()
+            && !self.exe_prefixes.is_empty()
+            && !self.selinux_prefixes.is_empty()
+            && (!self.allowed_ppids.is_empty() || !self.parent_exe_prefixes.is_empty())
+    }
+
+    /// Evaluates the multi-dimensional rule strictly against kernel-backed `/proc` anchors.
+    /// Deliberately ignores spoofable `comm` and `cmdline`.
+    pub fn matches(&self, kind: EventKind, snapshot: &ProcSnapshot) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
+        if !self.events.iter().any(|e| e == kind.as_str()) {
+            return false;
+        }
+
+        let Some(exe) = snapshot.exe.as_deref() else {
+            return false;
+        };
+        if exe.ends_with(" (deleted)") || !self.exe_prefixes.iter().any(|p| exe.starts_with(p)) {
+            return false;
+        }
+
+        let Some(ctx) = snapshot.selinux.as_deref() else {
+            return false;
+        };
+        if HARD_EXCLUDED_SELINUX_TOKENS
+            .iter()
+            .any(|tok| ctx.contains(tok))
+            || self.selinux_exclude.iter().any(|tok| ctx.contains(tok))
+        {
+            return false;
+        }
+        if !self.selinux_prefixes.iter().any(|p| ctx.starts_with(p)) {
+            return false;
+        }
+
+        let ppid_ok = snapshot
+            .ppid
+            .is_some_and(|p| self.allowed_ppids.contains(&p));
+        let pexe_ok = snapshot.parent_exe.as_deref().is_some_and(|pe| {
+            !pe.ends_with(" (deleted)")
+                && self
+                    .parent_exe_prefixes
+                    .iter()
+                    .any(|prefix| pe.starts_with(prefix))
+        });
+
+        ppid_ok || pexe_ok
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -79,6 +184,10 @@ pub struct Config {
     pub auto_allow_root_granted_apps: bool,
     /// Enhanced Mode: enables global `raw_syscalls:sys_exit` DKOM sweep, active SELinux polling, and full-event SELinux context capture (higher overhead & detection surface).
     pub enhanced_mode: bool,
+    /// Emit kernel-deduplicated `uid_restoration` info events to userspace for audit & multi-dimensional suppression.
+    pub emit_uid_restoration: bool,
+    /// Multi-dimensional suppression rules (`events` + read-only `exe` + `selinux` + parent lineage).
+    pub suppression_rules: Vec<SuppressionRule>,
     /// Notification fallback language: `"auto"`, `"zh-CN"`, `"zh-TW"`, or `"en"`.
     pub language: String,
     /// App/Shell UIDs allowed to trigger root/system escalation (recorded with `suppressed = true`).
@@ -157,6 +266,8 @@ impl Default for Config {
             auto_allow_self_and_managers: true,
             auto_allow_root_granted_apps: true,
             enhanced_mode: false,
+            emit_uid_restoration: true,
+            suppression_rules: SuppressionRule::default_rules(),
             language: "auto".to_string(),
             allowed_escalation_uids: Vec::new(),
             allowed_escalation_exes: vec![
@@ -245,6 +356,11 @@ impl Config {
             "en" | "en-US" | "en_US" => "en".to_string(),
             _ => "auto".to_string(),
         };
+        for rule in &mut self.suppression_rules {
+            if rule.name.trim().is_empty() {
+                rule.name = "custom_suppression_rule".to_string();
+            }
+        }
     }
 
     /// Returns whether `raw_syscalls:sys_exit` should be attached at runtime.
@@ -302,7 +418,7 @@ impl Config {
         Ok(())
     }
 
-    /// Returns `true` for noisy routine ART GC/Zygote startup syscalls.
+    /// Returns `true` for noisy routine ART GC/Zygote/USAP startup syscalls.
     pub fn is_art_startup_noise(&self, kind: EventKind, snapshot: &ProcSnapshot) -> bool {
         if !self.suppress_art_startup_noise {
             return false;
@@ -317,8 +433,25 @@ impl Config {
             return false;
         }
         snapshot.cmdline.as_deref().is_some_and(|cmd| {
-            cmd == "zygote64" || cmd.ends_with("_zygote") || cmd.starts_with("app_process ")
+            cmd == "zygote64"
+                || cmd == "zygote"
+                || cmd == "usap64"
+                || cmd == "usap32"
+                || cmd == "<pre-initialized>"
+                || cmd.ends_with("_zygote")
+                || cmd.starts_with("app_process ")
         })
+    }
+
+    /// Evaluates configured multi-dimensional suppression rules and returns the first matching rule.
+    pub fn match_suppression_rule(
+        &self,
+        kind: EventKind,
+        snapshot: &ProcSnapshot,
+    ) -> Option<&SuppressionRule> {
+        self.suppression_rules
+            .iter()
+            .find(|rule| rule.matches(kind, snapshot))
     }
 
     /// Returns `true` if the event matches a configured allowlist entry.
@@ -527,12 +660,104 @@ mod tests {
         assert!(cfg.is_art_startup_noise(EventKind::SyscallMemfdCreate, &zygote_app));
         assert!(!cfg.is_art_startup_noise(EventKind::SyscallBpf, &zygote_app));
 
+        for usap_cmd in ["usap64", "usap32", "<pre-initialized>"] {
+            let usap_proc = ProcSnapshot {
+                cmdline: Some(usap_cmd.to_string()),
+                exe: Some("/system/bin/app_process64".to_string()),
+                ..Default::default()
+            };
+            assert!(cfg.is_art_startup_noise(EventKind::SyscallMemfdCreate, &usap_proc));
+            assert!(cfg.is_art_startup_noise(EventKind::SyscallUserfaultfd, &usap_proc));
+        }
+
         let custom_app = ProcSnapshot {
             cmdline: Some("/data/local/tmp/exploit".to_string()),
             exe: Some("/data/local/tmp/exploit".to_string()),
             ..Default::default()
         };
         assert!(!cfg.is_art_startup_noise(EventKind::SyscallUserfaultfd, &custom_app));
+    }
+
+    #[test]
+    fn multidimensional_suppression_policy_rejects_spoofing_and_true_escalations() {
+        let cfg = Config::default();
+
+        // Legitimate vendor HAL uid_restoration (all 4 dimensions match)
+        let hal = ProcSnapshot {
+            exe: Some("/vendor/bin/hw/vendor.oplus.hardware.performance-service".to_string()),
+            ppid: Some(1),
+            selinux: Some("u:r:vendor_hal_perf_default:s0".to_string()),
+            ..Default::default()
+        };
+        let matched = cfg.match_suppression_rule(EventKind::UidRestoration, &hal);
+        assert_eq!(
+            matched.map(|r| r.name.as_str()),
+            Some("protected_daemon_uid_restoration")
+        );
+
+        // True escalation from the same binary is NEVER suppressed by the restoration rule
+        assert!(cfg
+            .match_suppression_rule(EventKind::CommitCreds, &hal)
+            .is_none());
+        assert!(cfg
+            .match_suppression_rule(EventKind::UidEscalation, &hal)
+            .is_none());
+
+        // Untrusted app SELinux context rejected even with ppid == 1 and /system/bin/app_process64
+        let app = ProcSnapshot {
+            exe: Some("/system/bin/app_process64".to_string()),
+            ppid: Some(1),
+            selinux: Some("u:r:untrusted_app:s0".to_string()),
+            ..Default::default()
+        };
+        assert!(cfg
+            .match_suppression_rule(EventKind::UidRestoration, &app)
+            .is_none());
+
+        // Writable path (/data/local/tmp) or deleted binary rejected even with spoofed parent/SELinux
+        let from_tmp = ProcSnapshot {
+            exe: Some("/data/local/tmp/SCENARIOD".to_string()),
+            ppid: Some(1),
+            selinux: Some("u:r:vendor_hal_perf_default:s0".to_string()),
+            ..Default::default()
+        };
+        assert!(cfg
+            .match_suppression_rule(EventKind::UidRestoration, &from_tmp)
+            .is_none());
+
+        let deleted_bin = ProcSnapshot {
+            exe: Some("/vendor/bin/hw/perf (deleted)".to_string()),
+            ppid: Some(1),
+            selinux: Some("u:r:vendor_hal_perf_default:s0".to_string()),
+            ..Default::default()
+        };
+        assert!(cfg
+            .match_suppression_rule(EventKind::UidRestoration, &deleted_bin)
+            .is_none());
+
+        // Non-init parent without matching parent_exe rejected
+        let rogue_parent = ProcSnapshot {
+            exe: Some("/vendor/bin/hw/perf".to_string()),
+            ppid: Some(4321),
+            parent_exe: Some("/data/local/tmp/launcher".to_string()),
+            selinux: Some("u:r:vendor_hal_perf_default:s0".to_string()),
+            ..Default::default()
+        };
+        assert!(cfg
+            .match_suppression_rule(EventKind::UidRestoration, &rogue_parent)
+            .is_none());
+
+        // Incomplete single-dimension rule is rejected by `is_valid()`
+        let weak_rule = SuppressionRule {
+            name: "weak".to_string(),
+            events: vec!["uid_restoration".to_string()],
+            exe_prefixes: vec!["/vendor/bin/".to_string()],
+            selinux_prefixes: vec![],
+            allowed_ppids: vec![1],
+            ..Default::default()
+        };
+        assert!(!weak_rule.is_valid());
+        assert!(!weak_rule.matches(EventKind::UidRestoration, &hal));
     }
 
     #[test]

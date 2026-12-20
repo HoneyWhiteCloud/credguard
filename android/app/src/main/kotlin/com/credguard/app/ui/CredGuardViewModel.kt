@@ -22,6 +22,8 @@ import com.credguard.app.data.ResolvedAppInfo
 import com.credguard.app.data.RootShell
 import com.credguard.app.data.applyPreset
 import com.credguard.app.notify.NotificationHelper
+import com.credguard.app.util.AppPreferences
+import com.credguard.app.util.AppUiPreferences
 import com.credguard.app.util.LocaleHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,7 +64,10 @@ data class SnackbarNotice(
 data class CredGuardUiState(
     val selectedTab: MainTab = MainTab.OVERVIEW,
     val logSource: LogSourceTab = LogSourceTab.EVENTS,
+    val appPrefs: AppUiPreferences = AppUiPreferences(),
     val showSplash: Boolean = true,
+    val showSettings: Boolean = false,
+    val showProjectAbout: Boolean = false,
     val showClearEventsDialog: Boolean = false,
     val showStopDaemonDialog: Boolean = false,
     val showExportSheet: Boolean = false,
@@ -75,6 +80,7 @@ data class CredGuardUiState(
     val savedConfig: CredGuardConfig = CredGuardConfig(),
     val draftConfig: CredGuardConfig = CredGuardConfig(),
     val autoAllowedEntries: List<AutoAllowEntry> = emptyList(),
+    val rootPackageHints: Map<Int, String> = emptyMap(),
     val installedApps: List<InstalledAppItem> = emptyList(),
     val loadingInstalledApps: Boolean = false,
     val events: List<EventRecord> = emptyList(),
@@ -90,8 +96,16 @@ data class CredGuardUiState(
 }
 
 class CredGuardViewModel(application: Application) : AndroidViewModel(application) {
-    private val _uiState = MutableStateFlow(CredGuardUiState())
+    private val initialPrefs = AppPreferences.load(application)
+    private val _uiState = MutableStateFlow(
+        CredGuardUiState(
+            appPrefs = initialPrefs,
+            showSplash = initialPrefs.showSplashAnimation,
+            hideSuppressed = initialPrefs.defaultHideSuppressed,
+        ),
+    )
     val uiState: StateFlow<CredGuardUiState> = _uiState.asStateFlow()
+    private var hasCompletedInitialLoad = false
 
     init {
         NotificationHelper.ensureChannels(application)
@@ -106,6 +120,68 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun dismissSplash() {
         _uiState.update { it.copy(showSplash = false) }
+    }
+
+    fun openSettings() {
+        _uiState.update { it.copy(showSettings = true, showProjectAbout = false) }
+    }
+
+    fun closeSettings() {
+        _uiState.update { it.copy(showSettings = false, showProjectAbout = false) }
+    }
+
+    fun openProjectAbout() {
+        _uiState.update { it.copy(showSettings = true, showProjectAbout = true) }
+    }
+
+    fun closeProjectAbout() {
+        _uiState.update { it.copy(showProjectAbout = false) }
+    }
+
+    fun onAppResumed() {
+        refreshNotificationPermission()
+        if (hasCompletedInitialLoad && _uiState.value.appPrefs.autoRefreshOnResume && _uiState.value.busyMessage == null) {
+            refreshLogsOnly()
+        }
+    }
+
+    private fun updateAppPrefs(transform: (AppUiPreferences) -> AppUiPreferences): AppUiPreferences {
+        val next = transform(_uiState.value.appPrefs)
+        AppPreferences.save(getApplication(), next)
+        _uiState.update { it.copy(appPrefs = next) }
+        return next
+    }
+
+    fun updateEventBufferSize(size: Int) {
+        val safe = size.coerceIn(AppUiPreferences.MIN_EVENT_BUFFER_SIZE, AppUiPreferences.MAX_EVENT_BUFFER_SIZE)
+        if (safe == _uiState.value.appPrefs.eventBufferSize) return
+        updateAppPrefs { it.copy(eventBufferSize = safe) }
+        refreshLogsOnly()
+    }
+
+    fun updateDaemonLogLines(lines: Int) {
+        val safe = lines.coerceIn(AppUiPreferences.MIN_DAEMON_LOG_LINES, AppUiPreferences.MAX_DAEMON_LOG_LINES)
+        if (safe == _uiState.value.appPrefs.daemonLogLines) return
+        updateAppPrefs { it.copy(daemonLogLines = safe) }
+        refreshLogsOnly()
+    }
+
+    fun updateDefaultHideSuppressed(enabled: Boolean) {
+        updateAppPrefs { it.copy(defaultHideSuppressed = enabled) }
+        _uiState.update { it.copy(hideSuppressed = enabled) }
+    }
+
+    fun updateReconcileHistoricalAllowlist(enabled: Boolean) {
+        updateAppPrefs { it.copy(reconcileHistoricalAllowlist = enabled) }
+        refreshLogsOnly()
+    }
+
+    fun updateShowSplashAnimation(enabled: Boolean) {
+        updateAppPrefs { it.copy(showSplashAnimation = enabled) }
+    }
+
+    fun updateAutoRefreshOnResume(enabled: Boolean) {
+        updateAppPrefs { it.copy(autoRefreshOnResume = enabled) }
     }
 
     fun setShowClearEventsDialog(show: Boolean) {
@@ -164,10 +240,82 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
         if (_uiState.value.installedApps.isNotEmpty() || _uiState.value.loadingInstalledApps) return
         viewModelScope.launch {
             _uiState.update { it.copy(loadingInstalledApps = true) }
-            val apps = runCatching { AppInfoResolver.listInstalledApps(localizedContext()) }
+            val hints = _uiState.value.rootPackageHints.ifEmpty {
+                runCatching { CredGuardRepository.fetchRootPackagesMap() }.getOrDefault(emptyMap())
+            }
+            val apps = runCatching { AppInfoResolver.listInstalledApps(localizedContext(), hints) }
                 .getOrDefault(emptyList())
             _uiState.update { it.copy(installedApps = apps, loadingInstalledApps = false) }
         }
+    }
+
+    private fun reconcileHistoricalEvents(
+        rawEvents: List<EventRecord>,
+        autoAllowed: List<AutoAllowEntry>,
+        cfg: CredGuardConfig,
+        enabled: Boolean,
+    ): List<EventRecord> {
+        if (!enabled) return rawEvents
+        val trustedMap = buildMap<Int, String> {
+            for (entry in autoAllowed) {
+                put(entry.appId % 100_000, entry.source)
+            }
+            for (uid in cfg.allowedEscalationUids) {
+                putIfAbsent(uid % 100_000, "manual_whitelist")
+            }
+        }
+        if (trustedMap.isEmpty()) return rawEvents
+        return rawEvents.map { ev ->
+            if (ev.suppressed) return@map ev
+            if (isLegacyProtectedDaemonRestore(ev)) {
+                return@map ev.copy(
+                    severity = "info",
+                    suppressed = true,
+                    allowSource = "cred_restoration_policy",
+                )
+            }
+            val oldUid = ev.oldUid ?: return@map ev
+            val src = trustedMap[oldUid % 100_000] ?: return@map ev
+            val isEsc = ev.event == "commit_creds_escalation" || ev.event == "uid_escalation"
+            when {
+                isEsc -> ev.copy(severity = "info", suppressed = true, allowSource = src)
+                src in setOf("self_app", "root_manager", "dynamic_manager") && ev.severity != "critical" ->
+                    ev.copy(suppressed = true, allowSource = src)
+                else -> ev
+            }
+        }
+    }
+
+    private fun isLegacyProtectedDaemonRestore(ev: EventRecord): Boolean {
+        if (ev.event != "uid_escalation" || ev.newUid != 0) return false
+        val proc = ev.proc ?: return false
+        if (proc.ppid != 1) return false
+        val exe = proc.exe ?: return false
+        if (exe.endsWith(" (deleted)")) return false
+        val roPrefix = listOf("/system/bin/", "/vendor/bin/", "/odm/bin/", "/system_ext/bin/", "/apex/")
+            .any { exe.startsWith(it) }
+        if (!roPrefix) return false
+        val ctx = proc.selinux ?: return false
+        val blocked = listOf("_app:", "isolated_app", "ephemeral_app", "u:r:shell:", "u:r:su:", "u:r:magisk:", "u:r:ksu:")
+        return ctx.startsWith("u:r:") && blocked.none { ctx.contains(it) }
+    }
+
+    private fun effectiveStatus(
+        rawStatus: DaemonStatus,
+        rawEvents: List<EventRecord>,
+        reconciledEvents: List<EventRecord>,
+        reconcileEnabled: Boolean,
+    ): DaemonStatus {
+        if (!reconcileEnabled) return rawStatus
+        val rawCritInBuf = rawEvents.count { it.severity == "critical" && !it.suppressed }
+        val recCritInBuf = reconciledEvents.count { it.severity == "critical" && !it.suppressed }
+        val downgraded = (rawCritInBuf - recCritInBuf).coerceAtLeast(0)
+        val adjustedCrit = if (rawStatus.totalEvents <= rawEvents.size) {
+            recCritInBuf
+        } else {
+            (rawStatus.criticalEvents - downgraded).coerceAtLeast(recCritInBuf)
+        }
+        return rawStatus.copy(criticalEvents = adjustedCrit)
     }
 
     fun refreshAll(preserveDraftIfDirty: Boolean = true) {
@@ -176,6 +324,7 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
             refreshNotificationPermission()
             val rootOk = RootShell.hasRoot()
             if (!rootOk) {
+                hasCompletedInitialLoad = true
                 _uiState.update {
                     it.copy(
                         rootGranted = false,
@@ -187,27 +336,37 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
             }
 
             runCatching {
-                val status = CredGuardRepository.fetchStatus()
-                val cfg = if (status.moduleInstalled) {
+                val prefs = _uiState.value.appPrefs
+                val rawStatus = CredGuardRepository.fetchStatus()
+                val cfg = if (rawStatus.moduleInstalled) {
                     runCatching { CredGuardRepository.fetchConfig() }.getOrDefault(CredGuardConfig())
                 } else {
                     CredGuardConfig()
                 }
-                val autoAllowed = if (status.moduleInstalled) {
+                val autoAllowed = if (rawStatus.moduleInstalled) {
                     runCatching { CredGuardRepository.fetchAutoAllowedEntries() }.getOrDefault(emptyList())
                 } else {
                     emptyList()
                 }
-                val events = CredGuardRepository.fetchEvents()
+                val rootHints = buildMap {
+                    putAll(runCatching { CredGuardRepository.fetchRootPackagesMap() }.getOrDefault(emptyMap()))
+                    for (entry in autoAllowed) {
+                        if (entry.packageName.isNotBlank()) put(entry.appId % 100_000, entry.packageName)
+                    }
+                }
+                val rawEvents = CredGuardRepository.fetchEvents(limit = prefs.eventBufferSize)
+                val events = reconcileHistoricalEvents(rawEvents, autoAllowed, cfg, prefs.reconcileHistoricalAllowlist)
+                val status = effectiveStatus(rawStatus, rawEvents, events, prefs.reconcileHistoricalAllowlist)
                 val allUids = buildSet {
                     events.mapNotNullTo(this) { it.oldUid }
                     addAll(cfg.allowedEscalationUids)
                     autoAllowed.mapTo(this) { it.appId }
                 }
-                val apps = AppInfoResolver.resolveAll(localizedContext(), allUids)
-                val daemonLog = CredGuardRepository.fetchDaemonLog()
-                RefreshBundle(status, cfg, autoAllowed, events, apps, daemonLog)
+                val apps = AppInfoResolver.resolveAll(localizedContext(), allUids, rootHints)
+                val daemonLog = CredGuardRepository.fetchDaemonLog(lines = prefs.daemonLogLines)
+                RefreshBundle(status, cfg, autoAllowed, rootHints, events, apps, daemonLog)
             }.onSuccess { bundle ->
+                hasCompletedInitialLoad = true
                 _uiState.update { prev ->
                     val nextDraft = if (preserveDraftIfDirty && prev.isDirty) prev.draftConfig else bundle.cfg
                     prev.copy(
@@ -217,12 +376,14 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
                         savedConfig = bundle.cfg,
                         draftConfig = nextDraft,
                         autoAllowedEntries = bundle.autoAllowed,
+                        rootPackageHints = bundle.rootHints,
                         events = bundle.events,
                         resolvedApps = prev.resolvedApps + bundle.apps,
                         daemonLog = bundle.daemonLog,
                     )
                 }
             }.onFailure { err ->
+                hasCompletedInitialLoad = true
                 _uiState.update {
                     it.copy(
                         rootGranted = true,
@@ -238,17 +399,28 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             _uiState.update { it.copy(refreshingLogs = true) }
             runCatching {
-                val status = CredGuardRepository.fetchStatus()
-                val events = CredGuardRepository.fetchEvents()
+                val state = _uiState.value
+                val prefs = state.appPrefs
+                val rawStatus = CredGuardRepository.fetchStatus()
+                val rawEvents = CredGuardRepository.fetchEvents(limit = prefs.eventBufferSize)
+                val events = reconcileHistoricalEvents(
+                    rawEvents,
+                    state.autoAllowedEntries,
+                    state.savedConfig,
+                    prefs.reconcileHistoricalAllowlist,
+                )
+                val status = effectiveStatus(rawStatus, rawEvents, events, prefs.reconcileHistoricalAllowlist)
                 val apps = AppInfoResolver.resolveAll(
                     localizedContext(),
                     events.mapNotNull { it.oldUid },
+                    state.rootPackageHints,
                 )
-                val daemonLog = CredGuardRepository.fetchDaemonLog()
+                val daemonLog = CredGuardRepository.fetchDaemonLog(lines = prefs.daemonLogLines)
                 RefreshBundle(
                     status = status,
-                    cfg = _uiState.value.savedConfig,
-                    autoAllowed = _uiState.value.autoAllowedEntries,
+                    cfg = state.savedConfig,
+                    autoAllowed = state.autoAllowedEntries,
+                    rootHints = state.rootPackageHints,
                     events = events,
                     apps = apps,
                     daemonLog = daemonLog,
@@ -266,6 +438,34 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
             }.onFailure { err ->
                 _uiState.update { it.copy(refreshingLogs = false) }
                 showSnackbar(str(R.string.msg_logs_refresh_failed, err.message ?: err.toString()))
+            }
+        }
+    }
+
+    fun pruneAllowlistedHistory() {
+        val state = _uiState.value
+        val allowedAppIds = buildSet {
+            state.autoAllowedEntries.mapTo(this) { it.appId % 100_000 }
+            state.savedConfig.allowedEscalationUids.mapTo(this) { it % 100_000 }
+        }
+        runBusy(str(R.string.msg_pruning_history)) {
+            val pruned = CredGuardRepository.pruneAllowlistedHistory(allowedAppIds)
+            val prefs = _uiState.value.appPrefs
+            val rawStatus = CredGuardRepository.fetchStatus()
+            val rawEvents = CredGuardRepository.fetchEvents(limit = prefs.eventBufferSize)
+            val events = reconcileHistoricalEvents(
+                rawEvents,
+                state.autoAllowedEntries,
+                state.savedConfig,
+                prefs.reconcileHistoricalAllowlist,
+            )
+            val status = effectiveStatus(rawStatus, rawEvents, events, prefs.reconcileHistoricalAllowlist)
+            _uiState.update { prev ->
+                prev.copy(
+                    status = status,
+                    events = events,
+                    snackbar = SnackbarNotice(str(R.string.msg_history_pruned, pruned)),
+                )
             }
         }
     }
@@ -288,14 +488,19 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
     fun saveDraft() {
         val draft = _uiState.value.draftConfig
         runBusy(str(R.string.msg_saving_config)) {
+            val prefs = _uiState.value.appPrefs
             CredGuardRepository.saveConfigAndReload(draft)
             val saved = CredGuardRepository.fetchConfig()
-            val status = CredGuardRepository.fetchStatus()
+            val rawStatus = CredGuardRepository.fetchStatus()
             val autoAllowed = runCatching { CredGuardRepository.fetchAutoAllowedEntries() }.getOrDefault(emptyList())
-            val daemonLog = CredGuardRepository.fetchDaemonLog()
+            val rawEvents = CredGuardRepository.fetchEvents(limit = prefs.eventBufferSize)
+            val events = reconcileHistoricalEvents(rawEvents, autoAllowed, saved, prefs.reconcileHistoricalAllowlist)
+            val status = effectiveStatus(rawStatus, rawEvents, events, prefs.reconcileHistoricalAllowlist)
+            val daemonLog = CredGuardRepository.fetchDaemonLog(lines = prefs.daemonLogLines)
             val apps = AppInfoResolver.resolveAll(
                 localizedContext(),
                 saved.allowedEscalationUids + autoAllowed.map { it.appId },
+                _uiState.value.rootPackageHints,
             )
             _uiState.update { prev ->
                 prev.copy(
@@ -303,6 +508,7 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
                     draftConfig = saved,
                     status = status,
                     autoAllowedEntries = autoAllowed,
+                    events = events,
                     resolvedApps = prev.resolvedApps + apps,
                     daemonLog = daemonLog,
                     snackbar = SnackbarNotice(str(R.string.msg_config_saved)),
@@ -341,10 +547,19 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
             val nextSaved = state.savedConfig.copy(
                 allowedEscalationUids = (state.savedConfig.allowedEscalationUids + uid).distinct(),
             )
+            val prefs = _uiState.value.appPrefs
             CredGuardRepository.saveConfigAndReload(nextSaved)
             val saved = CredGuardRepository.fetchConfig()
-            val status = CredGuardRepository.fetchStatus()
-            val daemonLog = CredGuardRepository.fetchDaemonLog()
+            val rawStatus = CredGuardRepository.fetchStatus()
+            val rawEvents = CredGuardRepository.fetchEvents(limit = prefs.eventBufferSize)
+            val events = reconcileHistoricalEvents(
+                rawEvents,
+                state.autoAllowedEntries,
+                saved,
+                prefs.reconcileHistoricalAllowlist,
+            )
+            val status = effectiveStatus(rawStatus, rawEvents, events, prefs.reconcileHistoricalAllowlist)
+            val daemonLog = CredGuardRepository.fetchDaemonLog(lines = prefs.daemonLogLines)
             _uiState.update { prev ->
                 prev.copy(
                     savedConfig = saved,
@@ -356,6 +571,7 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
                         saved
                     },
                     status = status,
+                    events = events,
                     daemonLog = daemonLog,
                     snackbar = SnackbarNotice(
                         message = str(R.string.msg_uid_allowed_now, label, uid),
@@ -370,12 +586,21 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
     fun revertAllowedUid(uid: Int) {
         val state = _uiState.value
         runBusy(str(R.string.msg_saving_config)) {
+            val prefs = _uiState.value.appPrefs
             val nextSaved = state.savedConfig.copy(
                 allowedEscalationUids = state.savedConfig.allowedEscalationUids - uid,
             )
             CredGuardRepository.saveConfigAndReload(nextSaved)
             val saved = CredGuardRepository.fetchConfig()
-            val status = CredGuardRepository.fetchStatus()
+            val rawStatus = CredGuardRepository.fetchStatus()
+            val rawEvents = CredGuardRepository.fetchEvents(limit = prefs.eventBufferSize)
+            val events = reconcileHistoricalEvents(
+                rawEvents,
+                state.autoAllowedEntries,
+                saved,
+                prefs.reconcileHistoricalAllowlist,
+            )
+            val status = effectiveStatus(rawStatus, rawEvents, events, prefs.reconcileHistoricalAllowlist)
             _uiState.update { prev ->
                 prev.copy(
                     savedConfig = saved,
@@ -387,6 +612,7 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
                         saved
                     },
                     status = status,
+                    events = events,
                     snackbar = SnackbarNotice(str(R.string.msg_uid_allow_reverted, uid)),
                 )
             }
@@ -397,7 +623,7 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
         runBusy(str(R.string.msg_starting_daemon)) {
             CredGuardRepository.startOrRestartDaemon()
             val status = CredGuardRepository.fetchStatus()
-            val daemonLog = CredGuardRepository.fetchDaemonLog()
+            val daemonLog = CredGuardRepository.fetchDaemonLog(lines = _uiState.value.appPrefs.daemonLogLines)
             _uiState.update {
                 it.copy(
                     status = status,
@@ -419,7 +645,7 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
         runBusy(str(R.string.msg_stopping_daemon)) {
             CredGuardRepository.stopDaemon()
             val status = CredGuardRepository.fetchStatus()
-            val daemonLog = CredGuardRepository.fetchDaemonLog()
+            val daemonLog = CredGuardRepository.fetchDaemonLog(lines = _uiState.value.appPrefs.daemonLogLines)
             _uiState.update {
                 it.copy(
                     status = status,
@@ -448,7 +674,7 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
         runBusy(str(R.string.msg_rebuilding_baseline)) {
             CredGuardRepository.resetBaseline()
             val status = CredGuardRepository.fetchStatus()
-            val daemonLog = CredGuardRepository.fetchDaemonLog()
+            val daemonLog = CredGuardRepository.fetchDaemonLog(lines = _uiState.value.appPrefs.daemonLogLines)
             _uiState.update {
                 it.copy(
                     status = status,
@@ -641,6 +867,7 @@ class CredGuardViewModel(application: Application) : AndroidViewModel(applicatio
         val status: DaemonStatus,
         val cfg: CredGuardConfig,
         val autoAllowed: List<AutoAllowEntry>,
+        val rootHints: Map<Int, String>,
         val events: List<EventRecord>,
         val apps: Map<Int, ResolvedAppInfo>,
         val daemonLog: String,

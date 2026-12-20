@@ -20,7 +20,9 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,16 +40,13 @@ import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -90,9 +89,10 @@ import com.credguard.app.ui.components.pressScale
 import com.credguard.app.ui.screens.LogsScreen
 import com.credguard.app.ui.screens.OverviewScreen
 import com.credguard.app.ui.screens.PolicyScreen
+import com.credguard.app.ui.screens.ProjectAboutScreen
 import com.credguard.app.ui.screens.ScopeScreen
+import com.credguard.app.ui.screens.SettingsScreen
 import com.credguard.app.ui.theme.CredGuardTheme
-import com.credguard.app.util.AppLanguage
 import com.credguard.app.util.LocaleHelper
 import java.io.File
 
@@ -117,7 +117,6 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
             val snackbarHostState = remember { SnackbarHostState() }
-            var showLangMenu by remember { mutableStateOf(false) }
             var pendingExportFormat by remember { mutableStateOf(ExportFormat.FULL_ZIP) }
             val currentLanguage = remember { LocaleHelper.getSelectedLanguage(this@MainActivity) }
 
@@ -172,6 +171,14 @@ class MainActivity : ComponentActivity() {
                         topBar = {
                             Column {
                                 TopAppBar(
+                                    navigationIcon = {
+                                        IconButton(onClick = { viewModel.openSettings() }) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Settings,
+                                                contentDescription = stringResource(R.string.action_settings),
+                                            )
+                                        }
+                                    },
                                     title = {
                                         Column {
                                             Text(
@@ -193,43 +200,6 @@ class MainActivity : ComponentActivity() {
                                         containerColor = MaterialTheme.colorScheme.surface,
                                     ),
                                     actions = {
-                                        Box {
-                                            IconButton(onClick = { showLangMenu = true }) {
-                                                Icon(
-                                                    Icons.Rounded.Translate,
-                                                    contentDescription = stringResource(R.string.action_language),
-                                                )
-                                            }
-                                            DropdownMenu(
-                                                expanded = showLangMenu,
-                                                onDismissRequest = { showLangMenu = false },
-                                            ) {
-                                                val options = listOf(
-                                                    AppLanguage.SYSTEM to stringResource(R.string.lang_system),
-                                                    AppLanguage.ZH_CN to stringResource(R.string.lang_zh_cn),
-                                                    AppLanguage.ZH_TW to stringResource(R.string.lang_zh_tw),
-                                                    AppLanguage.EN to stringResource(R.string.lang_en),
-                                                )
-                                                for ((lang, label) in options) {
-                                                    DropdownMenuItem(
-                                                        text = { Text(label) },
-                                                        trailingIcon = if (lang == currentLanguage) {
-                                                            { Icon(Icons.Rounded.Check, contentDescription = null) }
-                                                        } else {
-                                                            null
-                                                        },
-                                                        onClick = {
-                                                            showLangMenu = false
-                                                            if (lang != currentLanguage) {
-                                                                AppInfoResolver.clearLabelCache()
-                                                                viewModel.syncLanguageToConfig(lang.toDaemonLanguage())
-                                                                LocaleHelper.applyLanguage(this@MainActivity, lang)
-                                                            }
-                                                        },
-                                                    )
-                                                }
-                                            }
-                                        }
                                         IconButton(
                                             onClick = { viewModel.refreshAll() },
                                             enabled = state.busyMessage == null,
@@ -322,7 +292,11 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         },
-                        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                        snackbarHost = {
+                            if (!state.showSettings && !state.showProjectAbout) {
+                                SnackbarHost(hostState = snackbarHostState)
+                            }
+                        },
                     ) { innerPadding ->
                         AnimatedContent(
                             targetState = state.selectedTab,
@@ -377,6 +351,7 @@ class MainActivity : ComponentActivity() {
                                     onSearchChange = { viewModel.setSearchQuery(it) },
                                     onRefresh = { viewModel.refreshLogsOnly() },
                                     onOpenExportSheet = { viewModel.setShowExportSheet(true) },
+                                    onOpenSettings = { viewModel.openSettings() },
                                     onRequestClearEvents = { viewModel.setShowClearEventsDialog(true) },
                                     onCopyText = { label, text -> viewModel.copyToClipboard(label, text) },
                                     onAllowUidNow = { uid -> viewModel.allowUidImmediately(uid) },
@@ -457,6 +432,46 @@ class MainActivity : ComponentActivity() {
                     }
 
                     AnimatedVisibility(
+                        visible = state.showSettings,
+                        enter = fadeIn(tween(180)) + slideInHorizontally(tween(200)) { -it / 6 },
+                        exit = fadeOut(tween(140)) + slideOutHorizontally(tween(160)) { -it / 6 },
+                    ) {
+                        SettingsScreen(
+                            state = state,
+                            currentLanguage = currentLanguage,
+                            snackbarHostState = if (!state.showProjectAbout) snackbarHostState else null,
+                            onBack = { viewModel.closeSettings() },
+                            onUpdateEventBufferSize = { viewModel.updateEventBufferSize(it) },
+                            onUpdateDaemonLogLines = { viewModel.updateDaemonLogLines(it) },
+                            onToggleDefaultHideSuppressed = { viewModel.updateDefaultHideSuppressed(it) },
+                            onToggleReconcileHistorical = { viewModel.updateReconcileHistoricalAllowlist(it) },
+                            onPruneAllowlistedHistory = { viewModel.pruneAllowlistedHistory() },
+                            onSelectLanguage = { lang ->
+                                AppInfoResolver.clearLabelCache()
+                                viewModel.syncLanguageToConfig(lang.toDaemonLanguage())
+                                LocaleHelper.applyLanguage(this@MainActivity, lang)
+                            },
+                            onToggleSplashAnimation = { viewModel.updateShowSplashAnimation(it) },
+                            onToggleAutoRefreshOnResume = { viewModel.updateAutoRefreshOnResume(it) },
+                            onOpenProjectAbout = { viewModel.openProjectAbout() },
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = state.showProjectAbout,
+                        enter = fadeIn(tween(180)) + slideInHorizontally(tween(200)) { it / 5 },
+                        exit = fadeOut(tween(140)) + slideOutHorizontally(tween(160)) { it / 5 },
+                    ) {
+                        ProjectAboutScreen(
+                            state = state,
+                            snackbarHostState = snackbarHostState,
+                            onBack = { viewModel.closeProjectAbout() },
+                            onCopyText = { label, text -> viewModel.copyToClipboard(label, text) },
+                            onShowMessage = { msg -> viewModel.showSnackbar(msg) },
+                        )
+                    }
+
+                    AnimatedVisibility(
                         visible = state.showSplash,
                         exit = fadeOut(tween(180)),
                     ) {
@@ -483,7 +498,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        viewModel.refreshNotificationPermission()
+        viewModel.onAppResumed()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -497,6 +512,7 @@ class MainActivity : ComponentActivity() {
             if (fromLaunch) {
                 viewModel.dismissSplash()
             }
+            viewModel.closeSettings()
             viewModel.selectTab(MainTab.LOGS)
             viewModel.refreshLogsOnly()
         }

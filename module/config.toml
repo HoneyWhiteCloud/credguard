@@ -20,6 +20,20 @@ enhanced_mode = false
 # 是否挂载 raw_syscalls:sys_exit（默认关闭；开启增强模式或手动置 true 时启用）。
 watch_raw_sys_exit = false
 
+# 是否向用户态输出经内核 5 秒限流合并的 uid_restoration（合法权限恢复）审计记录，交由下方多维度规则标记 suppressed
+emit_uid_restoration = true
+
+# 多维度强绑定 suppressed 抑制规则（禁止仅凭 comm 放行；必须同时满足 event + 只读分区 exe + SELinux 域 + 父进程血缘）
+[[suppression_rules]]
+name = "protected_daemon_uid_restoration"
+events = ["uid_restoration"]
+exe_prefixes = ["/system/bin/", "/vendor/bin/", "/odm/bin/", "/system_ext/bin/", "/apex/"]
+selinux_prefixes = ["u:r:"]
+selinux_exclude = ["_app:", "isolated_app", "ephemeral_app", "u:r:shell:", "u:r:su:", "u:r:magisk:", "u:r:ksu:"]
+allowed_ppids = [1]
+parent_exe_prefixes = ["/system/bin/init"]
+drop_silently = false
+
 # 是否监控开机后的内核模块加载 (init_module / finit_module / module_load)
 watch_module_load = true
 

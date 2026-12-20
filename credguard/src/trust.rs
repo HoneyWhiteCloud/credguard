@@ -29,26 +29,32 @@ const SESSION_MAX_ENTRIES: usize = 2048;
 /// Built-in well-known Root Manager package names.
 const KNOWN_MANAGER_PACKAGES: &[&str] = &[
     "me.weishu.kernelsu",
+    "me.weishu.kernelsu.next",
     "org.bakasu.bakasu",
     "com.resukisu.resukisu",
     "com.sukisu.ultra",
+    "com.sukisu.manager",
+    "shirkneko.zako.sukisu",
     "irk.stary.sukisu",
+    "com.sakisu.sakisu",
     "com.rifsxd.ksunext",
+    "com.kowx712.ksu",
     "com.anatdx.yukisu",
     "me.garfieldhan.holysu",
     "com.topjohnwu.magisk",
     "io.github.vvb2060.magisk",
+    "io.github.vvb2060.magisk.lite",
     "io.github.huskydg.magisk",
     "nya.kitsune.magisk",
     "me.bmax.apatch",
 ];
 
-/// Built-in official KSU/BakaSU manager APK v2 certificate `(size, sha256_hex)` keys.
+/// Built-in official KSU/ReSukiSU/BakaSU/SukiSU/SakiSU/RKSU/MKSU/KSU-Next APK v2 cert keys.
 const BUILTIN_MANAGER_SIGNATURES: &[(u32, &str)] = &[
     (
         0x0377,
         "d3469712b6214462764a1d8d3e5cbe1d6819a0b629791b9f4101867821f1df64",
-    ), // Baka-SU/BakaSU
+    ), // Baka-SU/BakaSU & ReSukiSU
     (
         0x033b,
         "c371061b19d8c7d7d6133c6a9bafe198fa944e50c1b31c9d8daa8d7f1fc2d2d6",
@@ -57,7 +63,31 @@ const BUILTIN_MANAGER_SIGNATURES: &[(u32, &str)] = &[
         0x0375,
         "484fcba6e6c43b1fb09700633bf2fb4758f13cb0b2f4457b80d075084b26c588",
     ), // KOWX712/KernelSU
+    (
+        0x035c,
+        "947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef",
+    ), // SukiSU-Ultra
+    (
+        0x0310,
+        "f5391718452b269336a4cf0077b2fc4f9ae91253f061126a2708d5017134287c",
+    ), // XingChenRS/SakiSU
+    (
+        0x0396,
+        "f415f4ed9435427e1fdf7f1fccd4dbc07b3d6b8751e4dbcec6f19671f427870b",
+    ), // rsuntk/KernelSU (RKSU)
+    (
+        0x0180,
+        "7e0c6d7278a3bb8e364e0fcba95afaf3666cf5ff3c245a3b63c8833bd0445cc4",
+    ), // 5ec1cff/KernelSU (MKSU)
+    (
+        0x03e6,
+        "79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7",
+    ), // KernelSU-Next
 ];
+
+const PROBE_APP_PACKAGE: &str = "com.credguard.probe";
+const KSU_DEBUG_MANAGER_APPID_PATH: &str =
+    "/sys/module/kernelsu/parameters/ksu_debug_manager_appid";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AutoAllowEntry {
@@ -226,6 +256,50 @@ impl TrustedRegistry {
         result
     }
 
+    /// Recognizes a custom-signed or disguised KernelSU/ReSukiSU/SukiSU/BakaSU Manager APK at
+    /// runtime when the kernel itself has already transitioned its bundled `/data/app/.../libksud.so`
+    /// binary into the `u:r:ksu:*` SELinux domain.
+    pub fn observe_kernel_verified_manager(
+        &mut self,
+        uid: u32,
+        exe: Option<&str>,
+        cmdline: Option<&str>,
+        selinux: Option<&str>,
+    ) -> Option<&'static str> {
+        if !self.auto_allow_self_and_managers {
+            return None;
+        }
+        let sctx = selinux?;
+        if !sctx.starts_with("u:r:ksu:") {
+            return None;
+        }
+        let candidate_path = exe.filter(|p| is_manager_libksud_path(p)).or_else(|| {
+            cmdline
+                .and_then(|c| c.split_whitespace().next())
+                .filter(|p| is_manager_libksud_path(p))
+        })?;
+
+        let app_id = uid % AID_USER_OFFSET;
+        if app_id < credguard_common::AID_APP_START {
+            return None;
+        }
+        let pkg = pkg_from_data_app_path(candidate_path)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.primary_pkg_for(app_id));
+        if pkg == PROBE_APP_PACKAGE {
+            return None;
+        }
+
+        self.direct_trusted.entry(app_id).or_insert_with(|| {
+            info!(
+                "Auto-allowlisted kernel-verified KSU dynamic manager app_id={} pkg={} via {}",
+                app_id, pkg, candidate_path
+            );
+            ("dynamic_manager", pkg)
+        });
+        Some("dynamic_manager")
+    }
+
     /// Returns all auto-allowlisted entries, eagerly verifying `/data/app` APKs against dynamic
     /// and built-in manager signatures so disguised dynamic managers appear in UI/CLI previews.
     pub fn list_all_eager(&mut self) -> Vec<AutoAllowEntry> {
@@ -359,12 +433,29 @@ impl TrustedRegistry {
                     source: "root_manager",
                 });
             }
+
+            if let Ok(raw) = fs::read_to_string(KSU_DEBUG_MANAGER_APPID_PATH) {
+                if let Ok(uid) = raw.trim().parse::<u32>() {
+                    let app_id = uid % AID_USER_OFFSET;
+                    if app_id >= credguard_common::AID_APP_START {
+                        let pkg = self.primary_pkg_for(app_id);
+                        if pkg != PROBE_APP_PACKAGE {
+                            self.direct_trusted
+                                .entry(app_id)
+                                .or_insert(("root_manager", pkg));
+                        }
+                    }
+                }
+            }
         }
 
         if self.auto_allow_root_granted_apps {
             if let Ok(bytes) = fs::read(&self.paths.ksu_allowlist) {
                 for (app_id, pkg) in parse_ksu_allowlist(&bytes, &self.pkg_to_appid) {
                     let display_pkg = pkg.unwrap_or_else(|| self.primary_pkg_for(app_id));
+                    if display_pkg == PROBE_APP_PACKAGE {
+                        continue;
+                    }
                     self.direct_trusted
                         .entry(app_id)
                         .or_insert(("ksu_allowlist", display_pkg));
@@ -374,6 +465,9 @@ impl TrustedRegistry {
             if let Ok(raw) = fs::read_to_string(&self.paths.apatch_package_config) {
                 for (app_id, pkg) in parse_apatch_package_config(&raw, &self.pkg_to_appid) {
                     let display_pkg = pkg.unwrap_or_else(|| self.primary_pkg_for(app_id));
+                    if display_pkg == PROBE_APP_PACKAGE {
+                        continue;
+                    }
                     self.direct_trusted
                         .entry(app_id)
                         .or_insert(("apatch_allowlist", display_pkg));
@@ -387,15 +481,20 @@ impl TrustedRegistry {
                 if let Some(uid) = requester_uid {
                     let app_id = uid % AID_USER_OFFSET;
                     let pkg = self.primary_pkg_for(app_id);
-                    self.direct_trusted
-                        .entry(app_id)
-                        .or_insert(("root_manager", pkg));
+                    if pkg != PROBE_APP_PACKAGE {
+                        self.direct_trusted
+                            .entry(app_id)
+                            .or_insert(("root_manager", pkg));
+                    }
                 }
             }
             if self.auto_allow_root_granted_apps {
                 for uid in policy_uids {
                     let app_id = uid % AID_USER_OFFSET;
                     let pkg = self.primary_pkg_for(app_id);
+                    if pkg == PROBE_APP_PACKAGE {
+                        continue;
+                    }
                     self.direct_trusted
                         .entry(app_id)
                         .or_insert(("magisk_allowlist", pkg));
@@ -994,6 +1093,26 @@ fn index_data_app_apks(data_app_dir: &Path) -> HashMap<String, PathBuf> {
     map
 }
 
+fn is_manager_libksud_path(path: &str) -> bool {
+    path.starts_with("/data/app/")
+        && (path.ends_with("/lib/arm64/libksud.so")
+            || path.ends_with("/lib/arm64-v8a/libksud.so")
+            || path.ends_with("/lib/arm/libksud.so"))
+}
+
+fn pkg_from_data_app_path(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/data/app/")?;
+    for seg in rest.split('/') {
+        if seg.starts_with("~~") || seg == "lib" || seg == "arm64" || seg == "arm64-v8a" {
+            continue;
+        }
+        if let Some(pkg) = pkg_from_app_dirname(seg) {
+            return Some(pkg);
+        }
+    }
+    None
+}
+
 fn pkg_from_app_dirname(name: &str) -> Option<&str> {
     let pkg = name.split('-').next()?;
     if pkg.contains('.')
@@ -1294,5 +1413,76 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn recognizes_kernel_verified_disguised_ksu_manager_and_excludes_probe() {
+        let dir = std::env::temp_dir().join(format!(
+            "credguard-trust-resukisu-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let packages_list = dir.join("packages.list");
+        fs::write(
+            &packages_list,
+            "com.credguard.probe 10500 0 /data/user/0/com.credguard.probe default\n\
+             com.custom.disguised 10361 0 /data/user/0/com.custom.disguised default\n",
+        )
+        .unwrap();
+
+        // KSU allowlist contains com.credguard.probe, which must still remain excluded for testing
+        let mut ksu_bin = Vec::new();
+        ksu_bin.extend_from_slice(&KSU_ALLOWLIST_MAGIC.to_le_bytes());
+        ksu_bin.extend_from_slice(&4u32.to_le_bytes());
+        let mut e1 = vec![0u8; 776];
+        e1[0..4].copy_from_slice(&2u32.to_le_bytes());
+        e1[4..4 + "com.credguard.probe".len()].copy_from_slice(b"com.credguard.probe");
+        e1[260..264].copy_from_slice(&10_500i32.to_le_bytes());
+        e1[264] = 1;
+        ksu_bin.extend_from_slice(&e1);
+        let ksu_allowlist = dir.join(".allowlist");
+        fs::write(&ksu_allowlist, ksu_bin).unwrap();
+
+        let paths = TrustPaths {
+            packages_list,
+            data_app_dir: dir.join("app"),
+            ksu_dynamic_manager: dir.join("none0"),
+            ksu_dynamic_manager_alt: dir.join("none1"),
+            ksu_dynamic_managers_bin: dir.join("none2"),
+            ksu_allowlist,
+            apatch_package_config: dir.join("none4"),
+            magisk_db: dir.join("none5"),
+            magisk_bin: dir.join("none6"),
+        };
+
+        let cfg = Config::default();
+        let mut reg = TrustedRegistry::new(&cfg, paths);
+
+        // com.credguard.probe must not be auto-allowlisted even if in KSU .allowlist
+        assert_eq!(reg.check_uid(10_500), None);
+
+        // Custom-signed disguised ReSukiSU/KSU manager running libksud.so in u:r:ksu:s0 is recognized
+        let exe = "/data/app/~~Ta6SrwzhoQtRxpSi9fLjAQ==/com.custom.disguised-p9J332JN_gE2faxxy9mqPA==/lib/arm64/libksud.so";
+        assert_eq!(
+            reg.observe_kernel_verified_manager(10_361, Some(exe), None, Some("u:r:ksu:s0")),
+            Some("dynamic_manager")
+        );
+        // Subsequent checks (e.g. /system/bin/sh spawned by the manager) hit cached direct_trusted
+        assert_eq!(reg.check_uid(10_361), Some("dynamic_manager"));
+
+        // Untrusted app NOT in u:r:ksu:s0 is never accepted
+        assert_eq!(
+            reg.observe_kernel_verified_manager(
+                10_999,
+                Some(exe),
+                None,
+                Some("u:r:untrusted_app:s0")
+            ),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

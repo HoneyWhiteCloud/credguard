@@ -51,7 +51,9 @@ impl JsonlLogger {
         self.writer
             .write_all(line.as_bytes())
             .context("failed to write JSONL record")?;
-        self.writer.flush().context("failed to flush JSONL record")?;
+        self.writer
+            .flush()
+            .context("failed to flush JSONL record")?;
         self.current_bytes += line.len() as u64;
         Ok(())
     }
@@ -92,10 +94,8 @@ mod tests {
 
     #[test]
     fn logger_writes_and_rotates() {
-        let dir = std::env::temp_dir().join(format!(
-            "credguard-logger-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("credguard-logger-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

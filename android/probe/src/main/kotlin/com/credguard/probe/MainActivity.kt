@@ -25,21 +25,22 @@ class MainActivity : Activity() {
     private lateinit var logView: TextView
     private lateinit var probeBin: File
 
-    private val syscallTests = listOf(
-        "kTLS 挂载 (CRITICAL)" to "ktls",
-        "memfd_create" to "memfd",
-        "userfaultfd" to "userfaultfd",
-        "ptrace" to "ptrace",
-        "splice" to "splice",
-        "bpf" to "bpf",
-        "unshare" to "unshare",
-        "perf_event_open" to "perf",
-        "io_uring_setup" to "io_uring",
-    )
+    private lateinit var syscallTests: List<Pair<String, String>>
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         probeBin = File(applicationInfo.nativeLibraryDir, "libprobe_bin.so")
+        syscallTests = listOf(
+            getString(R.string.probe_btn_ktls) to "ktls",
+            "memfd_create" to "memfd",
+            "userfaultfd" to "userfaultfd",
+            "ptrace" to "ptrace",
+            "splice" to "splice",
+            "bpf" to "bpf",
+            "unshare" to "unshare",
+            "perf_event_open" to "perf",
+            "io_uring_setup" to "io_uring",
+        )
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#111418"))
@@ -63,7 +64,7 @@ class MainActivity : Activity() {
 
         root.addView(
             makeCard("#1B2128") {
-                addView(makeText("CredGuard 靶机", 22f, Color.WHITE, bold = true))
+                addView(makeText(getString(R.string.app_name), 22f, Color.WHITE, bold = true))
                 addView(
                     makeText(
                         "UID ${Process.myUid()} · PID ${Process.myPid()} · SELinux $selinuxCtx",
@@ -72,9 +73,14 @@ class MainActivity : Activity() {
                         topDp = 4,
                     ),
                 )
+                val binStatus = if (probeBin.exists() && probeBin.canExecute()) {
+                    getString(R.string.probe_status_ready, probeBin.name)
+                } else {
+                    getString(R.string.probe_status_missing, probeBin.absolutePath)
+                }
                 addView(
                     makeText(
-                        "探针二进制: ${if (probeBin.exists() && probeBin.canExecute()) "就绪 (${probeBin.name})" else "缺失/不可执行: ${probeBin.absolutePath}"}",
+                        getString(R.string.probe_bin_label, binStatus),
                         12f,
                         if (probeBin.canExecute()) Color.parseColor("#7CE38B") else Color.parseColor("#FF8A80"),
                         topDp = 4,
@@ -82,7 +88,7 @@ class MainActivity : Activity() {
                 )
                 addView(
                     makeText(
-                        "无害测试靶机：仅触发内核 syscall 入口或 127.0.0.1 回环 kTLS 供 CredGuard 验收（uid >= 10000），不利用漏洞、不修改系统文件。",
+                        getString(R.string.probe_desc),
                         12f,
                         Color.parseColor("#C5D0DA"),
                         topDp = 8,
@@ -93,8 +99,8 @@ class MainActivity : Activity() {
 
         root.addView(spacer(12))
 
-        val runAllBtn = makeButton("一键运行全部测试（逐项子进程隔离）", "#E65100", "#FFFFFF") {
-            appendLog("=== 开始全量无害探测（每项独立子进程）===")
+        val runAllBtn = makeButton(getString(R.string.probe_btn_run_all), "#E65100", "#FFFFFF") {
+            appendLog(getString(R.string.probe_log_batch_start))
             for ((_, op) in syscallTests) {
                 runProbeOp(op)
             }
@@ -102,7 +108,7 @@ class MainActivity : Activity() {
         root.addView(runAllBtn)
         root.addView(spacer(10))
 
-        val allActions = syscallTests + listOf("尝试 su -c id (提权)" to "__su_id__")
+        val allActions = syscallTests + listOf(getString(R.string.probe_btn_su) to "__su_id__")
         var i = 0
         while (i < allActions.size) {
             val row = LinearLayout(this).apply {
@@ -150,13 +156,13 @@ class MainActivity : Activity() {
                     gravity = Gravity.CENTER_VERTICAL
                 }
                 headerRow.addView(
-                    makeText("执行日志", 14f, Color.WHITE, bold = true).apply {
+                    makeText(getString(R.string.probe_log_title), 14f, Color.WHITE, bold = true).apply {
                         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                     },
                 )
                 headerRow.addView(
-                    makeButton("清空输出", "#232B35", "#C5D0DA") {
-                        logView.text = "点击上方按钮触发真实系统调用...\n"
+                    makeButton(getString(R.string.probe_btn_clear), "#232B35", "#C5D0DA") {
+                        logView.text = "${getString(R.string.probe_log_hint_cleared)}\n"
                     },
                 )
                 addView(headerRow)
@@ -165,7 +171,7 @@ class MainActivity : Activity() {
                     typeface = Typeface.MONOSPACE
                     textSize = 11.5f
                     setTextColor(Color.parseColor("#D5E1EC"))
-                    text = "就绪。点击上方按钮触发真实系统调用或提权探测...\n"
+                    text = "${getString(R.string.probe_log_hint_ready)}\n"
                     setPadding(0, dp(10), 0, 0)
                     setTextIsSelectable(true)
                 }
@@ -192,7 +198,7 @@ class MainActivity : Activity() {
     private fun runProbeOp(op: String) {
         executor.execute {
             if (!probeBin.exists() || !probeBin.canExecute()) {
-                appendLog("[$op] ERROR: 找不到可执行探针 ${probeBin.absolutePath}")
+                appendLog(getString(R.string.probe_err_missing_bin, op, probeBin.absolutePath))
                 return@execute
             }
             executeSubprocess(op, listOf(probeBin.absolutePath, op))
@@ -220,7 +226,7 @@ class MainActivity : Activity() {
             }
             val out = proc.inputStream.bufferedReader().readText().trim()
             val code = proc.exitValue()
-            val note = if (code == 159) " (SIGSYS: 已被 Android seccomp 拦截，内核入口已被探针捕获)" else ""
+            val note = if (code == 159) getString(R.string.probe_note_seccomp) else ""
             val body = if (out.isNotEmpty()) out else "no output"
             appendLog("[$label] exit=$code$note | $body")
         }.onFailure { err ->

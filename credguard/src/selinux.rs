@@ -78,10 +78,8 @@ mod tests {
 
     #[test]
     fn detects_enforcing_to_permissive_transition() {
-        let dir = std::env::temp_dir().join(format!(
-            "credguard-selinux-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("credguard-selinux-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("enforce");

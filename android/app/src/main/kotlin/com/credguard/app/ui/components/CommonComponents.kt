@@ -1,7 +1,8 @@
-@file:OptIn(ExperimentalLayoutApi::class)
+@file:OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 
 package com.credguard.app.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -10,6 +11,10 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,14 +46,25 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.SaveAlt
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -67,12 +83,15 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.credguard.app.R
 import com.credguard.app.data.ResolvedAppInfo
+import com.credguard.app.ui.ExportFormat
 import com.credguard.app.ui.theme.statusOkDark
 import com.credguard.app.ui.theme.statusOkLight
 
@@ -255,6 +274,63 @@ fun SectionCard(
 }
 
 @Composable
+fun ExpandableRowSection(
+    title: String,
+    initialExpanded: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    var expanded by remember(initialExpanded) { mutableStateOf(initialExpanded) }
+    val chevronRot by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(200),
+        label = "expand_chevron",
+    )
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { expanded = !expanded },
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    imageVector = Icons.Rounded.ExpandMore,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .graphicsLayer { rotationZ = chevronRot },
+                )
+            }
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = fadeIn(tween(180)) + expandVertically(),
+            exit = fadeOut(tween(130)) + shrinkVertically(),
+        ) {
+            Column(modifier = Modifier.padding(top = 10.dp)) {
+                content()
+            }
+        }
+    }
+}
+
+@Composable
 fun SettingSwitchRow(
     title: String,
     subtitle: String,
@@ -334,6 +410,7 @@ fun ChipListEditor(
     items: List<String>,
     placeholder: String,
     numericOnly: Boolean = false,
+    labelFormatter: (String) -> String = { it },
     onAdd: (String) -> Unit,
     onRemove: (String) -> Unit,
 ) {
@@ -355,26 +432,29 @@ fun ChipListEditor(
             .animateContentSize(animationSpec = spring(stiffness = 450f, dampingRatio = 0.95f))
             .padding(vertical = 6.dp),
     ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(modifier = Modifier.height(6.dp))
+        if (title.isNotBlank()) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+        }
         if (items.isNotEmpty()) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 for (item in items) {
+                    val display = labelFormatter(item)
                     InputChip(
                         selected = false,
                         onClick = { onRemove(item) },
-                        label = { Text(item) },
+                        label = { Text(display) },
                         trailingIcon = {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
-                                contentDescription = "移除 $item",
+                                contentDescription = stringResource(R.string.action_remove, display),
                                 modifier = Modifier.size(16.dp),
                             )
                         },
@@ -406,7 +486,136 @@ fun ChipListEditor(
                 onClick = { submit() },
                 modifier = Modifier.pressScale(),
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = "添加")
+                Icon(Icons.Rounded.Add, contentDescription = stringResource(R.string.action_add))
+            }
+        }
+    }
+}
+
+@Composable
+fun ExportLogsBottomSheet(
+    filteredCount: Int,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onSaveToDevice: (ExportFormat) -> Unit,
+    onShare: (ExportFormat) -> Unit,
+) {
+    var selectedFormat by remember { mutableStateOf(ExportFormat.FULL_ZIP) }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.FolderZip,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(26.dp),
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column {
+                    Text(
+                        text = stringResource(R.string.export_sheet_title),
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = stringResource(R.string.export_sheet_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            ExportFormatOption(
+                title = stringResource(R.string.export_format_zip_title),
+                description = stringResource(R.string.export_format_zip_desc),
+                selected = selectedFormat == ExportFormat.FULL_ZIP,
+                onClick = { selectedFormat = ExportFormat.FULL_ZIP },
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            ExportFormatOption(
+                title = stringResource(R.string.export_format_filtered_title),
+                description = stringResource(R.string.export_format_filtered_desc, filteredCount),
+                selected = selectedFormat == ExportFormat.FILTERED_JSONL,
+                onClick = { selectedFormat = ExportFormat.FILTERED_JSONL },
+            )
+
+            Spacer(modifier = Modifier.height(18.dp))
+            HorizontalDivider()
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Button(
+                    onClick = { onSaveToDevice(selectedFormat) },
+                    enabled = !busy,
+                    modifier = Modifier.weight(1f).pressScale(!busy),
+                ) {
+                    Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.export_action_save))
+                }
+                OutlinedButton(
+                    onClick = { onShare(selectedFormat) },
+                    enabled = !busy,
+                    modifier = Modifier.weight(1f).pressScale(!busy),
+                ) {
+                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.export_action_share))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExportFormatOption(
+    title: String,
+    description: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(14.dp)
+    Surface(
+        shape = shape,
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            RadioButton(selected = selected, onClick = onClick)
+            Spacer(modifier = Modifier.width(6.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

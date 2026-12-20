@@ -7,6 +7,7 @@ import android.os.Build
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.graphics.drawable.toBitmap
+import com.credguard.app.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
@@ -18,6 +19,10 @@ object AppInfoResolver {
 
     private val infoCache = ConcurrentHashMap<Int, ResolvedAppInfo>()
     private val iconCache = ConcurrentHashMap<Int, ImageBitmap>()
+
+    fun clearLabelCache() {
+        infoCache.clear()
+    }
 
     fun getCachedInfo(uid: Int): ResolvedAppInfo? = infoCache[uid]
 
@@ -36,7 +41,7 @@ object AppInfoResolver {
                     result[uid] = cached
                     continue
                 }
-                val resolved = resolveSingle(pm, uid)
+                val resolved = resolveSingle(context, pm, uid)
                 infoCache[uid] = resolved
                 result[uid] = resolved
             }
@@ -44,21 +49,53 @@ object AppInfoResolver {
         }
     }
 
-    private fun resolveSingle(pm: PackageManager, uid: Int): ResolvedAppInfo {
+    suspend fun listInstalledApps(context: Context): List<InstalledAppItem> = withContext(Dispatchers.IO) {
+        val pm = context.packageManager
+        val apps = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getInstalledApplications(0)
+            }
+        }.getOrDefault(emptyList())
+
+        val seenUids = HashSet<Int>()
+        val items = ArrayList<InstalledAppItem>(apps.size)
+        for (app in apps) {
+            val uid = app.uid % AID_USER_OFFSET
+            if (uid < 10_000 || !seenUids.add(uid)) continue
+            val pkg = app.packageName
+            val label = runCatching { pm.getApplicationLabel(app).toString() }.getOrNull().orEmpty().ifBlank { pkg }
+            val isSys = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
+                (app.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+            if (!iconCache.containsKey(uid)) {
+                runCatching {
+                    pm.getApplicationIcon(app).toBitmap(width = 96, height = 96).asImageBitmap()
+                }.getOrNull()?.let { iconCache[uid] = it }
+            }
+            infoCache.putIfAbsent(uid, ResolvedAppInfo(uid, label, pkg, isSys))
+            items.add(InstalledAppItem(uid = uid, label = label, packageName = pkg, isSystem = isSys))
+        }
+        items.sortWith(compareBy<InstalledAppItem> { it.isSystem }.thenBy { it.label.lowercase() })
+        items
+    }
+
+    private fun resolveSingle(context: Context, pm: PackageManager, uid: Int): ResolvedAppInfo {
         val appId = uid % AID_USER_OFFSET
         when (appId) {
             0 -> return ResolvedAppInfo(uid, "root", null, isSystem = true)
             1000 -> {
                 resolvePackageVisual(pm, "android", uid)
-                return ResolvedAppInfo(uid, "Android 系统", "android", isSystem = true)
+                return ResolvedAppInfo(uid, context.getString(R.string.app_label_android_system), "android", isSystem = true)
             }
             2000 -> {
                 resolvePackageVisual(pm, "com.android.shell", uid)
-                return ResolvedAppInfo(uid, "ADB Shell", "com.android.shell", isSystem = true)
+                return ResolvedAppInfo(uid, context.getString(R.string.app_label_adb_shell), "com.android.shell", isSystem = true)
             }
         }
         if (appId in AID_ISOLATED_START..AID_ISOLATED_END) {
-            return ResolvedAppInfo(uid, "隔离沙箱 ($appId)", null, isSystem = false)
+            return ResolvedAppInfo(uid, context.getString(R.string.app_label_isolated, appId), null, isSystem = false)
         }
 
         val packages = pm.getPackagesForUid(uid)?.takeIf { it.isNotEmpty() }
@@ -71,8 +108,8 @@ object AppInfoResolver {
             val isSys = appInfo != null &&
                 ((appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
                     (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0)
-            val displayLabel = if ((packages.size) > 1) {
-                "$label 等 ${packages.size} 个应用"
+            val displayLabel = if (packages.size > 1) {
+                context.getString(R.string.app_label_multi_pkg, label, packages.size)
             } else {
                 label
             }
@@ -81,7 +118,11 @@ object AppInfoResolver {
 
         return ResolvedAppInfo(
             uid = uid,
-            label = if (appId < 10_000) "系统服务 ($appId)" else "未知应用 ($appId)",
+            label = if (appId < 10_000) {
+                context.getString(R.string.app_label_sys_service, appId)
+            } else {
+                context.getString(R.string.app_label_unknown_app, appId)
+            },
             packageName = null,
             isSystem = appId < 10_000,
         )

@@ -13,9 +13,17 @@ class AlertReceiver : BroadcastReceiver() {
         val event = intent.getStringExtra("event").orEmpty().ifBlank { "alert" }
         val severity = intent.getStringExtra("severity").orEmpty().ifBlank { "critical" }
         val tag = intent.getStringExtra("tag").orEmpty().ifBlank { "credguard_$event" }
-        val title = intent.getStringExtra("title").orEmpty().ifBlank { "CredGuard 高危告警" }
+        val title = intent.getStringExtra("title").orEmpty().ifBlank { "CredGuard Alert" }
         val body = intent.getStringExtra("body").orEmpty()
         val tsMs = intent.getLongExtra("ts", System.currentTimeMillis())
+
+        val reason = intent.getStringExtra("reason")?.takeIf { it.isNotBlank() }
+        val pid = intent.getStringExtra("pid")?.toIntOrNull()
+        val oldUid = intent.getStringExtra("old_uid")?.toIntOrNull()
+        val newUid = intent.getStringExtra("new_uid")?.toIntOrNull()
+        val comm = intent.getStringExtra("comm")?.takeIf { it.isNotBlank() }
+        val exe = intent.getStringExtra("exe")?.takeIf { it.isNotBlank() }
+        val extraPath = intent.getStringExtra("extra_path")?.takeIf { it.isNotBlank() }
 
         val channelId = if (severity == "critical") {
             NotificationHelper.CHANNEL_CRITICAL
@@ -36,6 +44,13 @@ class AlertReceiver : BroadcastReceiver() {
             title = title,
             body = body,
             tsMs = tsMs,
+            reason = reason,
+            pid = pid,
+            oldUid = oldUid,
+            newUid = newUid,
+            comm = comm,
+            exe = exe,
+            extraPath = extraPath,
         )
         resultCode = if (posted) {
             Activity.RESULT_OK

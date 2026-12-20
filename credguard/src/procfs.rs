@@ -32,8 +32,13 @@ pub struct ProcSnapshot {
 }
 
 impl ProcSnapshot {
-    /// Captures `/proc/<pid>` metadata with optional parent-process and notable open-FD forensics.
-    pub fn capture_with(pid: u32, include_parent: bool, include_fds: bool) -> Self {
+    /// Captures `/proc/<pid>` metadata with optional parent-process, open-FD, and SELinux context forensics.
+    pub fn capture_with(
+        pid: u32,
+        include_parent: bool,
+        include_fds: bool,
+        include_selinux: bool,
+    ) -> Self {
         let base = PathBuf::from(format!("/proc/{pid}"));
         if !base.exists() {
             return Self::default();
@@ -41,7 +46,11 @@ impl ProcSnapshot {
 
         let cmdline = read_cmdline(&base);
         let exe = read_exe(&base);
-        let selinux = read_selinux(&base);
+        let selinux = if include_selinux {
+            read_selinux(&base)
+        } else {
+            None
+        };
         let (ppid, status_uid) = read_status_fields(&base);
 
         let (parent_comm, parent_exe, parent_selinux) = if include_parent {
@@ -50,7 +59,11 @@ impl ProcSnapshot {
                 (
                     read_trimmed(&pbase.join("comm")),
                     read_exe(&pbase),
-                    read_selinux(&pbase),
+                    if include_selinux {
+                        read_selinux(&pbase)
+                    } else {
+                        None
+                    },
                 )
             } else {
                 (None, None, None)

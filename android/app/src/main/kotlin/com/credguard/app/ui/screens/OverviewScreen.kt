@@ -31,6 +31,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -46,7 +47,6 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -58,11 +58,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.credguard.app.R
 import com.credguard.app.data.AppInfoResolver
 import com.credguard.app.ui.CredGuardUiState
+import com.credguard.app.ui.EventFilter
 import com.credguard.app.ui.components.AppIconBadge
 import com.credguard.app.ui.components.PulsingStatusDot
 import com.credguard.app.ui.components.SectionCard
@@ -77,11 +80,14 @@ fun OverviewScreen(
     state: CredGuardUiState,
     onRequestNotificationPermission: () -> Unit,
     onStartOrRestart: () -> Unit,
-    onStop: () -> Unit,
+    onRequestStop: () -> Unit,
     onTestNotify: () -> Unit,
     onResetBaseline: () -> Unit,
     onOptimizeWakeWhitelist: () -> Unit,
-    onOpenLogs: () -> Unit,
+    onOpenExportSheet: () -> Unit,
+    onOpenLogs: (EventFilter) -> Unit,
+    onOpenPolicy: () -> Unit,
+    onOpenScope: () -> Unit,
 ) {
     val context = LocalContext.current
     val status = state.status
@@ -98,10 +104,18 @@ fun OverviewScreen(
         label = "hero_bg",
     )
 
-    val animTotalEvents by animateIntAsState(status.totalEvents, tween(380), label = "total_ev")
-    val animCriticalEvents by animateIntAsState(status.criticalEvents, tween(380), label = "crit_ev")
-    val animBaselineCount by animateIntAsState(status.baselineCount, tween(380), label = "base_cnt")
-    val animAttachedProbes by animateIntAsState(status.attachedProbes, tween(380), label = "probes_cnt")
+    val animTotalEvents by animateIntAsState(status.totalEvents, tween(360), label = "total_ev")
+    val animCriticalEvents by animateIntAsState(status.criticalEvents, tween(360), label = "crit_ev")
+    val animBaselineCount by animateIntAsState(status.baselineCount, tween(360), label = "base_cnt")
+    val animAttachedProbes by animateIntAsState(status.attachedProbes, tween(360), label = "probes_cnt")
+
+    fun openNotificationSettings() {
+        onRequestNotificationPermission()
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        }
+        runCatching { context.startActivity(intent) }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -119,14 +133,14 @@ fun OverviewScreen(
             ) {
                 if (state.rootGranted == false) {
                     BannerCard(
-                        title = "未获得 Root 权限",
-                        body = "请在 ReSukiSU / KernelSU / Magisk / APatch 管理器中授予 CredGuard Root 权限后点击右上角刷新。",
+                        title = stringResource(R.string.banner_no_root_title),
+                        body = stringResource(R.string.banner_no_root_body),
                         isError = true,
                     )
                 } else {
                     BannerCard(
-                        title = "未检测到后端模块",
-                        body = "未找到 /data/adb/modules/credguard，请先刷入纯后端模块 ZIP 并重启设备。",
+                        title = stringResource(R.string.banner_no_module_title),
+                        body = stringResource(R.string.banner_no_module_body),
                         isError = true,
                     )
                 }
@@ -140,17 +154,11 @@ fun OverviewScreen(
                 exit = fadeOut(tween(160)) + shrinkVertically(),
             ) {
                 BannerCard(
-                    title = "通知权限未授予",
-                    body = "开启 CredGuard 通知权限后，高危事件可实时唤醒独立通道通知。",
+                    title = stringResource(R.string.banner_no_notif_title),
+                    body = stringResource(R.string.banner_no_notif_body),
                     isError = false,
-                    actionLabel = "开启通知",
-                    onAction = {
-                        onRequestNotificationPermission()
-                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                        }
-                        runCatching { context.startActivity(intent) }
-                    },
+                    actionLabel = stringResource(R.string.banner_no_notif_action),
+                    onAction = ::openNotificationSettings,
                 )
             }
         }
@@ -162,10 +170,10 @@ fun OverviewScreen(
                 exit = fadeOut(tween(160)) + shrinkVertically(),
             ) {
                 BannerCard(
-                    title = "建议加入后台唤醒白名单",
-                    body = "加入 Doze 电池优化白名单后，App 依然无需常驻后台，但被后端告警广播踹醒时可避免被系统延迟。",
+                    title = stringResource(R.string.banner_battery_title),
+                    body = stringResource(R.string.banner_battery_body),
                     isError = false,
-                    actionLabel = "一键加入",
+                    actionLabel = stringResource(R.string.banner_battery_action),
                     onAction = onOptimizeWakeWhitelist,
                 )
             }
@@ -205,7 +213,9 @@ fun OverviewScreen(
                                 Column {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text(
-                                            text = if (status.running) "内核探针运行中" else "守护进程未运行",
+                                            text = stringResource(
+                                                if (status.running) R.string.hero_running else R.string.hero_stopped,
+                                            ),
                                             style = MaterialTheme.typography.titleLarge,
                                             fontWeight = FontWeight.Bold,
                                         )
@@ -214,7 +224,7 @@ fun OverviewScreen(
                                     }
                                     Text(
                                         text = buildString {
-                                            append(status.moduleVersion ?: "模块未安装")
+                                            append(status.moduleVersion ?: stringResource(R.string.hero_module_missing))
                                             status.pid?.let { append(" · PID $it") }
                                         },
                                         style = MaterialTheme.typography.bodySmall.merge(TabularTextStyle),
@@ -231,7 +241,7 @@ fun OverviewScreen(
                                 },
                             ) {
                                 Text(
-                                    text = "SELinux: ${status.selinuxMode}",
+                                    text = stringResource(R.string.hero_selinux_badge, status.selinuxMode),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (selinuxOk) {
                                         MaterialTheme.colorScheme.onSecondaryContainer
@@ -252,15 +262,9 @@ fun OverviewScreen(
                             HeroBadge(
                                 label = "RSS ${status.rssKb?.let { String.format(Locale.US, "%.1f MB", it / 1024.0) } ?: "—"}",
                             )
-                            HeroBadge(
-                                label = "OOM ${status.oomScoreAdj ?: "—"}",
-                            )
-                            HeroBadge(
-                                label = "cgroup ${status.cgroupV2 ?: "—"}",
-                            )
-                            HeroBadge(
-                                label = "$animAttachedProbes 探针",
-                            )
+                            HeroBadge(label = "OOM ${status.oomScoreAdj ?: "—"}")
+                            HeroBadge(label = "cgroup ${status.cgroupV2 ?: "—"}")
+                            HeroBadge(label = stringResource(R.string.hero_probes_count, animAttachedProbes))
                         }
                     }
                 }
@@ -269,8 +273,8 @@ fun OverviewScreen(
 
         item {
             SectionCard(
-                title = "守护控制与自检",
-                subtitle = "通过 root CLI 控制后端服务并验证广播通知链路",
+                title = stringResource(R.string.section_control_title),
+                subtitle = stringResource(R.string.section_control_subtitle),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -287,11 +291,15 @@ fun OverviewScreen(
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (status.running) "重启服务" else "启动服务")
+                        Text(
+                            stringResource(
+                                if (status.running) R.string.btn_restart_daemon else R.string.btn_start_daemon,
+                            ),
+                        )
                     }
 
                     OutlinedButton(
-                        onClick = onStop,
+                        onClick = onRequestStop,
                         enabled = state.busyMessage == null && status.running,
                         colors = ButtonDefaults.outlinedButtonColors(
                             contentColor = MaterialTheme.colorScheme.error,
@@ -300,7 +308,7 @@ fun OverviewScreen(
                     ) {
                         Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("停止服务")
+                        Text(stringResource(R.string.btn_stop_daemon))
                     }
                 }
 
@@ -317,69 +325,131 @@ fun OverviewScreen(
                     ) {
                         Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("测试通知")
+                        Text(stringResource(R.string.btn_test_notify), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
 
-                    OutlinedButton(
-                        onClick = onResetBaseline,
+                    FilledTonalButton(
+                        onClick = onOpenExportSheet,
                         enabled = state.busyMessage == null,
                         modifier = Modifier.weight(1f).pressScale(state.busyMessage == null),
                     ) {
-                        Text("重建基线")
+                        Icon(Icons.Rounded.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.btn_export_diagnostics), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                OutlinedButton(
+                    onClick = onResetBaseline,
+                    enabled = state.busyMessage == null,
+                    modifier = Modifier.fillMaxWidth().pressScale(state.busyMessage == null),
+                ) {
+                    Text(stringResource(R.string.btn_reset_baseline))
                 }
             }
         }
 
         item {
-            SectionCard(title = "核心指标") {
+            SectionCard(title = stringResource(R.string.section_metrics_title)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    MetricBox("已记录事件", animTotalEvents.toString(), Modifier.weight(1f))
-                    MetricBox("高危告警", animCriticalEvents.toString(), Modifier.weight(1f), highlightError = status.criticalEvents > 0)
+                    MetricBox(
+                        label = stringResource(R.string.metric_recorded_events),
+                        value = animTotalEvents.toString(),
+                        onClick = { onOpenLogs(EventFilter.ALL) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    MetricBox(
+                        label = stringResource(R.string.metric_critical_alerts),
+                        value = animCriticalEvents.toString(),
+                        highlightError = status.criticalEvents > 0,
+                        onClick = { onOpenLogs(EventFilter.CRITICAL) },
+                        modifier = Modifier.weight(1f),
+                    )
                 }
                 Spacer(modifier = Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    MetricBox("SHA-256 基线", "$animBaselineCount 文件", Modifier.weight(1f))
-                    MetricBox("挂载 eBPF", "$animAttachedProbes 探针", Modifier.weight(1f))
+                    MetricBox(
+                        label = stringResource(R.string.metric_trusted_apps),
+                        value = stringResource(
+                            R.string.metric_trusted_value,
+                            state.autoAllowedEntries.size,
+                            state.savedConfig.allowedEscalationUids.size,
+                        ),
+                        compact = true,
+                        onClick = onOpenPolicy,
+                        modifier = Modifier.weight(1f),
+                    )
+                    MetricBox(
+                        label = stringResource(R.string.metric_baseline_files),
+                        value = stringResource(R.string.metric_baseline_value, animBaselineCount),
+                        compact = true,
+                        onClick = onOpenPolicy,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
         }
 
         item {
-            SectionCard(title = "内核与运行环境") {
+            SectionCard(title = stringResource(R.string.section_env_title)) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    EnvChip("bpffs", status.bpffs)
-                    EnvChip("tracefs", status.tracefs)
-                    EnvChip("BTF", status.btf)
-                    EnvChip("sysctl 收敛", status.hardeningEnabled)
-                    EnvChip("App 通知权限", state.notificationsGranted)
-                    EnvChip("免电池优化", status.batteryWhitelisted)
+                    EnvStatusPill("bpffs", status.bpffs)
+                    EnvStatusPill("tracefs", status.tracefs)
+                    EnvStatusPill("BTF", status.btf)
+                    EnvStatusPill(
+                        label = stringResource(R.string.env_enhanced_mode),
+                        ok = state.savedConfig.enhancedMode,
+                        neutralWhenOff = true,
+                        onClick = onOpenScope,
+                    )
+                    EnvStatusPill(
+                        label = stringResource(R.string.env_sysctl_hardening),
+                        ok = status.hardeningEnabled,
+                        neutralWhenOff = true,
+                        onClick = onOpenScope,
+                    )
+                    EnvStatusPill(
+                        label = stringResource(R.string.env_notif_perm),
+                        ok = state.notificationsGranted,
+                        onClick = if (!state.notificationsGranted) ::openNotificationSettings else null,
+                    )
+                    EnvStatusPill(
+                        label = stringResource(R.string.env_battery_opt),
+                        ok = status.batteryWhitelisted,
+                        onClick = if (!status.batteryWhitelisted) onOptimizeWakeWhitelist else null,
+                    )
                 }
             }
         }
 
         item {
             SectionCard(
-                title = "最近高危告警",
-                subtitle = if (recentCriticals.isEmpty()) "暂无未放行的高危事件" else "最近 ${recentCriticals.size} 条 critical 级别记录",
+                title = stringResource(R.string.section_recent_crit_title),
+                subtitle = if (recentCriticals.isEmpty()) {
+                    stringResource(R.string.section_recent_crit_empty_sub)
+                } else {
+                    stringResource(R.string.section_recent_crit_count_sub, recentCriticals.size)
+                },
                 trailing = {
-                    TextButton(onClick = onOpenLogs) {
-                        Text("查看全部")
+                    TextButton(onClick = { onOpenLogs(EventFilter.CRITICAL) }) {
+                        Text(stringResource(R.string.action_view_all))
                     }
                 },
             ) {
                 if (recentCriticals.isEmpty()) {
                     Text(
-                        text = "当前设备未捕获到未放行的高危提权或内核篡改告警。",
+                        text = stringResource(R.string.section_recent_crit_empty_body),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -396,7 +466,7 @@ fun OverviewScreen(
                                 .fillMaxWidth()
                                 .clip(shape)
                                 .pressScale()
-                                .clickable { onOpenLogs() },
+                                .clickable { onOpenLogs(EventFilter.CRITICAL) },
                         ) {
                             Row(
                                 modifier = Modifier.padding(12.dp),
@@ -425,7 +495,7 @@ fun OverviewScreen(
                                     val summary = buildString {
                                         appInfo?.let { append("${it.label} · ") }
                                         ev.reason?.let { append("$it · ") }
-                                        ev.pid?.let { append("PID $it (${ev.comm ?: "?"}) UID ${ev.oldUid}->${ev.newUid}") }
+                                        ev.pid?.let { append("PID $it (${ev.comm ?: "?"}) UID ${ev.oldUid}→${ev.newUid}") }
                                         ev.integrity?.let { append(it.path) }
                                     }
                                     if (summary.isNotEmpty()) {
@@ -509,45 +579,88 @@ private fun HeroBadge(label: String) {
 private fun MetricBox(
     label: String,
     value: String,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier,
     highlightError: Boolean = false,
+    compact: Boolean = false,
 ) {
+    val shape = RoundedCornerShape(14.dp)
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = shape,
         color = MaterialTheme.colorScheme.surfaceContainer,
-        modifier = modifier,
+        modifier = modifier
+            .clip(shape)
+            .pressScale()
+            .clickable(onClick = onClick),
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = value,
-                style = MaterialTheme.typography.titleLarge.merge(TabularTextStyle),
+                style = (if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge)
+                    .merge(TabularTextStyle),
                 fontWeight = FontWeight.Bold,
                 color = if (highlightError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
 }
 
 @Composable
-private fun EnvChip(label: String, ok: Boolean) {
-    SuggestionChip(
-        onClick = {},
-        icon = {
+private fun EnvStatusPill(
+    label: String,
+    ok: Boolean,
+    neutralWhenOff: Boolean = false,
+    onClick: (() -> Unit)? = null,
+) {
+    val shape = RoundedCornerShape(10.dp)
+    val bg = when {
+        ok -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+        neutralWhenOff -> MaterialTheme.colorScheme.surfaceContainer
+        else -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
+    }
+    val iconTint = when {
+        ok -> MaterialTheme.colorScheme.primary
+        neutralWhenOff -> MaterialTheme.colorScheme.onSurfaceVariant
+        else -> MaterialTheme.colorScheme.tertiary
+    }
+    val baseModifier = if (onClick != null) {
+        Modifier.clip(shape).clickable(onClick = onClick)
+    } else {
+        Modifier
+    }
+    Surface(
+        shape = shape,
+        color = bg,
+        modifier = baseModifier,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
             Icon(
                 imageVector = if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
                 contentDescription = null,
-                tint = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(16.dp),
+                tint = iconTint,
+                modifier = Modifier.size(15.dp),
             )
-        },
-        label = { Text("$label: ${if (ok) "是" else "否"}") },
-    )
+            Text(
+                text = "$label: ${stringResource(if (ok) R.string.env_yes else R.string.env_no)}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+    }
 }
 
 private fun formatShortTime(tsMs: Long): String = runCatching {

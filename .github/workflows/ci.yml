@@ -1,0 +1,346 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "lts/**"]
+  pull_request:
+    branches: [main, "lts/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/lts/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  BPF_LINKER_VERSION: "v0.13.0"
+
+jobs:
+  # ============================================================================
+  # Job 1: LF Audit, ShellCheck, Neuro-Channel Spec Self-Test & Rust Unit Tests
+  # ============================================================================
+  lint-and-test:
+    name: Static Checks & Rust Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify LF line endings on all tracked text files
+        run: |
+          echo "Checking every tracked non-.bat/.ps1 text file for CRLF (\r)..."
+          bad=0
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              *.bat|*.ps1|*.webp|*.png|*.jar|*.zip|*.apk|*.so|*.o|*.jks|*.keystore) continue ;;
+            esac
+            [ -f "$f" ] || continue
+            if grep -Iq . "$f" && grep -Iq $'\r' "$f"; then
+              echo "::error file=$f::CRLF line endings detected; please convert to LF."
+              bad=1
+            fi
+          done < <(git ls-files -z)
+          if [ "$bad" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Run ShellCheck on build & Root module scripts
+        run: |
+          shellcheck --version
+          shellcheck --shell=bash --severity=warning build.sh
+          shellcheck --shell=sh --severity=warning \
+            -e SC1091,SC2018,SC2019,SC2034,SC2148,SC2153,SC2154,SC2155,SC3043 \
+            module/*.sh \
+            module/META-INF/com/google/android/update-binary
+
+      - name: Verify Neuro-Channel Release Spec validator
+        run: python3 scripts/neuro_channel.py --self-test
+
+      - name: Verify Rust toolchain (from rust-toolchain.toml)
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and host build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "host-lint"
+
+      - name: Check Rust formatting
+        run: |
+          cargo fmt --all -- --check
+          (cd credguard-ebpf && cargo fmt --all -- --check)
+
+      - name: Run Cargo Clippy (strict workspace lints, zero warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+  # ============================================================================
+  # Job 2: Zero-BTF eBPF + Static aarch64 Daemon/Probe Cross-Compile & Module ZIP
+  # ============================================================================
+  build-backend:
+    name: eBPF, Daemon & Module ZIP
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_RELEASE_LTO: thin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust aarch64 musl target
+        run: |
+          rustup show active-toolchain
+          rustup target add aarch64-unknown-linux-musl
+
+      - name: Cache prebuilt bpf-linker ${{ env.BPF_LINKER_VERSION }}
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/credguard-tools
+          key: bpf-linker-linux-x86_64-${{ env.BPF_LINKER_VERSION }}
+
+      - name: Install bpf-linker ${{ env.BPF_LINKER_VERSION }}
+        run: |
+          mkdir -p "$HOME/.cache/credguard-tools" "$HOME/.cargo/bin"
+          CACHED_BIN="$HOME/.cache/credguard-tools/bpf-linker-${BPF_LINKER_VERSION}"
+          if [ ! -x "$CACHED_BIN" ]; then
+            if ! command -v zstd >/dev/null 2>&1; then
+              sudo apt-get update && sudo apt-get install -y zstd
+            fi
+            URL="https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+            curl -fsSL "$URL" -o /tmp/bpf-linker.tar.zst
+            TMP_EXTRACT="$(mktemp -d)"
+            tar --zstd -xf /tmp/bpf-linker.tar.zst -C "$TMP_EXTRACT"
+            BIN_FOUND="$(find "$TMP_EXTRACT" -type f -name bpf-linker | head -n 1)"
+            [ -n "$BIN_FOUND" ] || { echo "::error::bpf-linker binary not found in archive"; exit 1; }
+            install -m 0755 "$BIN_FOUND" "$CACHED_BIN"
+            rm -rf "$TMP_EXTRACT" /tmp/bpf-linker.tar.zst
+          fi
+          install -m 0755 "$CACHED_BIN" "$HOME/.cargo/bin/bpf-linker"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/bpf-linker" --version
+
+      - name: Cache Cargo cross-compilation artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "backend-ebpf-musl"
+          workspaces: |
+            .
+            credguard-ebpf
+
+      - name: Build eBPF probes, daemon, probe-bin & module ZIP
+        run: |
+          VERSION="$(awk -F= '/^version=/{sub(/\r$/, "", $2); print $2; exit}' module/module.prop | awk '{print $1}')"
+          CREDGUARD_VERSION="$VERSION" bash ./build.sh --build-probe --target musl
+
+      - name: Verify eBPF ELF, stripped aarch64 ELFs, 16KB page alignment & ZIP layout
+        run: |
+          BPF_DESC="$(file module/bin/credguard.bpf.o)"
+          echo "eBPF object: $BPF_DESC"
+          printf '%s\n' "$BPF_DESC" | grep -qi 'eBPF' || {
+            echo "::error::module/bin/credguard.bpf.o is not a valid eBPF ELF ($BPF_DESC)"
+            exit 1
+          }
+
+          for bin_path in \
+            module/bin/credguard \
+            android/probe/src/main/jniLibs/arm64-v8a/libprobe_bin.so; do
+            file_desc="$(file "$bin_path")"
+            echo "Checking $bin_path: $file_desc"
+            if ! printf '%s\n' "$file_desc" | grep -qi 'ARM aarch64'; then
+              echo "::error::$bin_path is not an ARM aarch64 ELF ($file_desc)"
+              exit 1
+            fi
+            if printf '%s\n' "$file_desc" | grep -q 'not stripped' || ! printf '%s\n' "$file_desc" | grep -Eq '(^|, )stripped($|,)'; then
+              echo "::error::$bin_path is not stripped ($file_desc)"
+              exit 1
+            fi
+            if ! readelf -lW "$bin_path" | awk '
+              function hex2dec(s,   i, c, v) {
+                sub(/^0[xX]/, "", s);
+                v = 0;
+                for (i = 1; i <= length(s); i++) {
+                  c = index("0123456789abcdef", tolower(substr(s, i, 1))) - 1;
+                  if (c < 0) return -1;
+                  v = v * 16 + c;
+                }
+                return v;
+              }
+              $1 == "LOAD" {
+                load_count++;
+                if (hex2dec($NF) < 16384) bad = 1;
+              }
+              END { exit (load_count > 0 && !bad) ? 0 : 1 }
+            '; then
+              echo "::error::$bin_path has missing or < 16KB (0x4000) LOAD segment alignment!"
+              readelf -lW "$bin_path"
+              exit 1
+            fi
+          done
+
+          ZIP_FILE="$(find dist -maxdepth 1 -name 'credguard-*.zip' | head -n 1)"
+          [ -s "$ZIP_FILE" ] || { echo "::error::Missing module ZIP under dist/"; exit 1; }
+          unzip -t "$ZIP_FILE" >/dev/null
+          for entry in \
+            module.prop \
+            config.toml \
+            customize.sh \
+            service.sh \
+            uninstall.sh \
+            skip_mount \
+            META-INF/com/google/android/update-binary \
+            META-INF/com/google/android/updater-script \
+            bin/credguard \
+            bin/credguard.bpf.o; do
+            unzip -l "$ZIP_FILE" "$entry" >/dev/null || {
+              echo "::error::$ZIP_FILE missing required entry: $entry"
+              exit 1
+            }
+          done
+
+          python3 - "$ZIP_FILE" <<'PY'
+          import sys, zipfile
+          zpath = sys.argv[1]
+          exec_entries = {
+              "bin/credguard",
+              "customize.sh",
+              "service.sh",
+              "uninstall.sh",
+              "META-INF/com/google/android/update-binary",
+          }
+          lf_entries = {
+              "module.prop",
+              "config.toml",
+              "customize.sh",
+              "service.sh",
+              "uninstall.sh",
+              "META-INF/com/google/android/update-binary",
+              "META-INF/com/google/android/updater-script",
+          }
+          with zipfile.ZipFile(zpath, "r") as zf:
+              for name in exec_entries:
+                  mode = (zf.getinfo(name).external_attr >> 16) & 0o777
+                  if (mode & 0o111) == 0:
+                      raise SystemExit(f"Expected executable permission on {name} inside {zpath}, got {oct(mode)}")
+              for name in lf_entries:
+                  if b"\r" in zf.read(name):
+                      raise SystemExit(f"CRLF detected in {name} inside {zpath}")
+          print(f"Verified ZIP permissions & LF hygiene: {zpath}")
+          PY
+
+      - name: Upload probe-bin JNI library for Android build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: probe-jni-${{ github.run_id }}-${{ github.run_attempt }}
+          path: android/probe/src/main/jniLibs/arm64-v8a/libprobe_bin.so
+          retention-days: 1
+
+      - name: Upload module ZIP for CI bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: module-zip-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/credguard-*.zip
+          retention-days: 1
+
+  # ============================================================================
+  # Job 3: Android Control App & Probe App Build, Tests, Lint & Zero-INTERNET Gate
+  # ============================================================================
+  build-android:
+    name: Android APKs, Lint & Security Gate
+    needs: build-backend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download probe-bin JNI library
+        uses: actions/download-artifact@v4
+        with:
+          name: probe-jni-${{ github.run_id }}-${{ github.run_attempt }}
+          path: android/probe/src/main/jniLibs/arm64-v8a
+
+      - name: Download packaged module ZIP
+        uses: actions/download-artifact@v4
+        with:
+          name: module-zip-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Android unit tests, Lint & release APK builds
+        working-directory: android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :probe:lintDebug :app:assembleRelease :probe:assembleRelease
+
+      - name: Enforce zero-INTERNET permission gate & verify Probe APK native binary
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          AAPT2="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -type f -name aapt2 2>/dev/null | sort -V | tail -n 1)"
+          [ -x "$AAPT2" ] || { echo "::error::aapt2 not found under $SDK_ROOT/build-tools"; exit 1; }
+
+          APP_APK="android/app/build/outputs/apk/release/app-release.apk"
+          PROBE_APK="android/probe/build/outputs/apk/release/probe-release.apk"
+          [ -s "$APP_APK" ] || { echo "::error::Missing $APP_APK"; exit 1; }
+          [ -s "$PROBE_APK" ] || { echo "::error::Missing $PROBE_APK"; exit 1; }
+
+          echo "=== Permissions declared in com.credguard.app ==="
+          PERMS="$("$AAPT2" dump permissions "$APP_APK")"
+          echo "$PERMS"
+          if printf '%s\n' "$PERMS" | grep -q 'android.permission.INTERNET'; then
+            echo "::error::SECURITY GATE FAILED: com.credguard.app must NEVER declare android.permission.INTERNET!"
+            exit 1
+          fi
+
+          python3 - "$PROBE_APK" <<'PY'
+          import struct, sys, zipfile
+          apk = sys.argv[1]
+          target = "lib/arm64-v8a/libprobe_bin.so"
+          with zipfile.ZipFile(apk, "r") as zf:
+              if target not in zf.namelist():
+                  raise SystemExit(f"{apk} is missing {target}")
+              info = zf.getinfo(target)
+              if info.file_size <= 64:
+                  raise SystemExit(f"{target} inside {apk} is too small ({info.file_size} bytes)")
+              hdr = zf.read(target)[:20]
+              if hdr[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", hdr, 18)[0] != 183:
+                  raise SystemExit(f"{target} inside {apk} is not a 64-bit little-endian ARM64 ELF")
+          print(f"Verified ARM64 ELF probe binary ({info.file_size} bytes) in {apk}")
+          PY
+
+          if ! "$AAPT2" dump xmltree "$PROBE_APK" --file AndroidManifest.xml | grep -Eq 'extractNativeLibs.*=(true|\(type 0x12\)0xffffffff)'; then
+            echo "::error::$PROBE_APK must set android:extractNativeLibs=true (useLegacyPackaging=true) so libprobe_bin.so can be executed from nativeLibraryDir!"
+            exit 1
+          fi
+
+          VERSION="$(awk -F= '/^version=/{sub(/\r$/, "", $2); print $2; exit}' module/module.prop | awk '{print $1}')"
+          cp "$APP_APK" "dist/credguard-app-${VERSION}-release.apk"
+          cp "$PROBE_APK" "dist/credguard-probe-${VERSION}-release.apk"
+          (
+            cd dist
+            sha256sum "credguard-${VERSION}.zip" "credguard-app-${VERSION}-release.apk" "credguard-probe-${VERSION}-release.apk" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload consolidated CI artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: credguard-ci-${{ github.sha }}
+          path: |
+            dist/credguard-*.zip
+            dist/credguard-app-*-release.apk
+            dist/credguard-probe-*-release.apk
+            dist/SHA256SUMS.txt
+          retention-days: 7

@@ -12,6 +12,7 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import com.credguard.app.MainActivity
 import com.credguard.app.R
+import com.credguard.app.util.LocaleHelper
 
 object NotificationHelper {
     const val ACTION_ALERT = "com.credguard.app.ACTION_ALERT"
@@ -22,21 +23,22 @@ object NotificationHelper {
     private const val COLOR_INFO = 0xFF00506E.toInt()
 
     fun ensureChannels(context: Context) {
-        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        val ctx = LocaleHelper.wrapContext(context)
+        val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
         val critical = NotificationChannel(
             CHANNEL_CRITICAL,
-            "高危安全告警",
+            ctx.getString(R.string.notif_channel_critical_name),
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-            description = "提权跳变、内核模块加载、SELinux 降级、kTLS 及系统文件篡改告警"
+            description = ctx.getString(R.string.notif_channel_critical_desc)
             enableVibration(true)
         }
         val info = NotificationChannel(
             CHANNEL_INFO,
-            "常规监控事件",
+            ctx.getString(R.string.notif_channel_info_name),
             NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
-            description = "低等级系统调用与常规监控事件通知"
+            description = ctx.getString(R.string.notif_channel_info_desc)
         }
         nm.createNotificationChannel(critical)
         nm.createNotificationChannel(info)
@@ -62,12 +64,87 @@ object NotificationHelper {
         return channel.importance != NotificationManager.IMPORTANCE_NONE
     }
 
-    internal fun cleanNotificationTitle(raw: String): String = raw
+    internal fun cleanNotificationTitle(raw: String, fallback: String = "Security Event"): String = raw
         .removePrefix("CredGuard 高危告警: ")
         .removePrefix("CredGuard 事件: ")
+        .removePrefix("CredGuard Critical: ")
+        .removePrefix("CredGuard Event: ")
         .removePrefix("CredGuard: ")
         .trim()
-        .ifEmpty { "安全事件" }
+        .ifEmpty { fallback }
+
+    fun localizeTitle(
+        context: Context,
+        event: String,
+        rawTitle: String,
+        reason: String?,
+        oldUid: Int?,
+        newUid: Int?,
+        extraPath: String?,
+    ): String {
+        val ctx = LocaleHelper.wrapContext(context)
+        return when (event) {
+            "test" -> ctx.getString(R.string.notif_title_test)
+            "uid_escalation", "commit_creds_escalation" -> if (oldUid != null && newUid != null) {
+                ctx.getString(R.string.notif_title_escalation, oldUid, newUid)
+            } else {
+                cleanNotificationTitle(rawTitle, ctx.getString(R.string.notif_fallback_title))
+            }
+            "module_load" -> ctx.getString(R.string.notif_title_module_load)
+            "selinux_write_enforce" -> ctx.getString(R.string.notif_title_selinux_write)
+            "selinux_permissive", "selinux_permissive_initial" -> ctx.getString(R.string.notif_title_selinux_permissive)
+            "privileged_exec" -> ctx.getString(R.string.notif_title_priv_exec, reason ?: "suspicious")
+            "ktls_attach" -> ctx.getString(R.string.notif_title_ktls)
+            "file_integrity_mismatch" -> ctx.getString(R.string.notif_title_integrity, extraPath ?: "system")
+            else -> cleanNotificationTitle(rawTitle, ctx.getString(R.string.notif_fallback_title))
+        }
+    }
+
+    fun localizeBody(
+        context: Context,
+        event: String,
+        rawBody: String,
+        pid: Int?,
+        oldUid: Int?,
+        newUid: Int?,
+        comm: String?,
+        exe: String?,
+        extraPath: String?,
+    ): String {
+        val ctx = LocaleHelper.wrapContext(context)
+        if (event == "test") {
+            return ctx.getString(R.string.notif_body_test)
+        }
+        if (pid != null && oldUid != null && newUid != null) {
+            val appName = resolveShortAppName(ctx, oldUid)
+            val actor = buildString {
+                if (!appName.isNullOrBlank()) append("$appName · ")
+                append("PID $pid (${comm ?: "?"}) UID $oldUid→$newUid")
+            }
+            val detail = buildString {
+                append(actor)
+                if (!exe.isNullOrBlank()) append(" | exe=$exe")
+                if (!extraPath.isNullOrBlank()) append(" | fd=$extraPath")
+            }
+            return detail
+        }
+        return rawBody
+    }
+
+    private fun resolveShortAppName(context: Context, uid: Int): String? {
+        if (uid < 10_000) return null
+        return runCatching {
+            val pm = context.packageManager
+            val pkg = pm.getPackagesForUid(uid)?.firstOrNull() ?: return null
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(pkg, 0)
+            }
+            pm.getApplicationLabel(info).toString().takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
 
     fun postAlert(
         context: Context,
@@ -77,32 +154,41 @@ object NotificationHelper {
         title: String,
         body: String,
         tsMs: Long,
+        reason: String? = null,
+        pid: Int? = null,
+        oldUid: Int? = null,
+        newUid: Int? = null,
+        comm: String? = null,
+        exe: String? = null,
+        extraPath: String? = null,
     ): Boolean {
+        val ctx = LocaleHelper.wrapContext(context)
         val isCritical = severity == "critical"
         val channelId = if (isCritical) CHANNEL_CRITICAL else CHANNEL_INFO
-        if (!canPostNotifications(context, channelId)) {
+        if (!canPostNotifications(ctx, channelId)) {
             return false
         }
 
-        val nm = context.getSystemService(NotificationManager::class.java) ?: return false
-        val launchIntent = Intent(context, MainActivity::class.java).apply {
+        val nm = ctx.getSystemService(NotificationManager::class.java) ?: return false
+        val launchIntent = Intent(ctx, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(MainActivity.EXTRA_OPEN_TAB, "logs")
             putExtra(MainActivity.EXTRA_ALERT_EVENT, event)
         }
         val pendingIntent = PendingIntent.getActivity(
-            context,
+            ctx,
             tag.hashCode(),
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val cleanedTitle = cleanNotificationTitle(title)
-        val notif = Notification.Builder(context, channelId)
+        val localizedTitle = localizeTitle(ctx, event, title, reason, oldUid, newUid, extraPath)
+        val localizedBody = localizeBody(ctx, event, body, pid, oldUid, newUid, comm, exe, extraPath)
+        val notif = Notification.Builder(ctx, channelId)
             .setSmallIcon(R.drawable.ic_stat_shield)
-            .setContentTitle(cleanedTitle)
-            .setContentText(body)
-            .setStyle(Notification.BigTextStyle().bigText(body))
+            .setContentTitle(localizedTitle)
+            .setContentText(localizedBody)
+            .setStyle(Notification.BigTextStyle().bigText(localizedBody))
             .setColor(if (isCritical) COLOR_CRITICAL else COLOR_INFO)
             .setWhen(if (tsMs > 0L) tsMs else System.currentTimeMillis())
             .setShowWhen(true)

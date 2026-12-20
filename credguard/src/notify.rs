@@ -27,6 +27,17 @@ enum BroadcastOutcome {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct NotifyMeta {
+    pub reason: Option<String>,
+    pub pid: Option<u32>,
+    pub old_uid: Option<u32>,
+    pub new_uid: Option<u32>,
+    pub comm: Option<String>,
+    pub exe: Option<String>,
+    pub extra_path: Option<String>,
+}
+
 struct NotifyJob {
     event: String,
     severity: String,
@@ -34,6 +45,7 @@ struct NotifyJob {
     title: String,
     body: String,
     ts_ms: u64,
+    meta: NotifyMeta,
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +127,7 @@ impl Notifier {
                         &job.title,
                         &job.body,
                         job.ts_ms,
+                        &job.meta,
                     );
                     bcast_cmd
                         .stdin(Stdio::null())
@@ -123,7 +136,8 @@ impl Notifier {
                     let outcome = match tokio::process::Command::from(bcast_cmd).output().await {
                         Ok(out) => {
                             let stdout = String::from_utf8_lossy(&out.stdout);
-                            let classified = classify_broadcast_output(out.status.success(), &stdout);
+                            let classified =
+                                classify_broadcast_output(out.status.success(), &stdout);
                             if classified == BroadcastOutcome::Unavailable {
                                 debug!(
                                     "App broadcast unavailable for {app_package} (status={}): {}",
@@ -163,7 +177,8 @@ impl Notifier {
                                 let title = job.title.clone();
                                 let body = job.body.clone();
                                 tokio::spawn(async move {
-                                    let visible = wait_for_notification_visible_async(&pkg, &tag).await;
+                                    let visible =
+                                        wait_for_notification_visible_async(&pkg, &tag).await;
                                     if !should_fallback_to_shell(outcome, true, true, visible) {
                                         debug!(
                                             "App notification visible for {pkg} tag={tag}; skipping shell fallback"
@@ -191,7 +206,14 @@ impl Notifier {
         Self { filter, tx }
     }
 
-    pub fn notify(&mut self, event: &str, severity: &str, title: String, body: String) {
+    pub fn notify(
+        &mut self,
+        event: &str,
+        severity: &str,
+        title: String,
+        body: String,
+        meta: NotifyMeta,
+    ) {
         if !self.filter.should_send(event, severity, Instant::now()) {
             return;
         }
@@ -202,6 +224,7 @@ impl Notifier {
             title,
             body,
             ts_ms: current_unix_ts_ms(),
+            meta,
         };
         if let Err(err) = self.tx.try_send(job) {
             debug!("Dropping notification for {event}: {err}");
@@ -209,7 +232,12 @@ impl Notifier {
     }
 }
 
-pub fn send_test_notification_sync(app_package: &str, fallback_shell: bool) -> anyhow::Result<String> {
+pub fn send_test_notification_sync(
+    app_package: &str,
+    fallback_shell: bool,
+    title: &str,
+    body: &str,
+) -> anyhow::Result<String> {
     let app_package = app_package.trim();
     let ts_ms = current_unix_ts_ms();
     if !app_package.is_empty() {
@@ -218,9 +246,10 @@ pub fn send_test_notification_sync(app_package: &str, fallback_shell: bool) -> a
             "test",
             "critical",
             "credguard_test",
-            "CredGuard 测试通知",
-            "CredGuard 高危事件实时通知功能工作正常。",
+            title,
+            body,
             ts_ms,
+            &NotifyMeta::default(),
         )
         .output()
         .with_context(|| format!("failed to execute {CMD_BIN} broadcast"))?;
@@ -232,7 +261,7 @@ pub fn send_test_notification_sync(app_package: &str, fallback_shell: bool) -> a
                 return Ok(format!("Delivered via {app_package}"));
             }
             BroadcastOutcome::MutedByUser => {
-                bail!("{app_package} 已收到测试广播，但应用通知权限已关闭，请在系统设置中开启");
+                bail!("{app_package} received test broadcast, but notifications are disabled in system settings");
             }
             BroadcastOutcome::Unavailable => {
                 debug!(
@@ -252,24 +281,19 @@ pub fn send_test_notification_sync(app_package: &str, fallback_shell: bool) -> a
                 }
                 if !should_fallback_to_shell(outcome, fallback_shell, pkg_enabled, visible) {
                     if pkg_enabled {
-                        bail!("{app_package} 已安装但未检测到通知弹出，且已关闭 Shell 降级");
+                        bail!("{app_package} is installed but notification did not appear, and shell fallback is disabled");
                     }
-                    bail!("{app_package} 未安装且已关闭 Shell 降级通知");
+                    bail!("{app_package} is not installed and shell fallback is disabled");
                 }
             }
         }
     } else if !fallback_shell {
-        bail!("未配置通知 App 包名且已关闭 Shell 降级通知");
+        bail!("notify_app_package is empty and shell fallback is disabled");
     }
 
-    let out = build_notify_cmd(
-        "credguard_test",
-        "CredGuard 测试通知",
-        "CredGuard 高危事件实时通知功能工作正常。",
-        true,
-    )
-    .output()
-    .with_context(|| format!("failed to execute {CMD_BIN}"))?;
+    let out = build_notify_cmd("credguard_test", title, body, true)
+        .output()
+        .with_context(|| format!("failed to execute {CMD_BIN}"))?;
 
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -442,6 +466,7 @@ fn is_notification_visible_sync(pkg: &str, tag: &str) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_app_broadcast_cmd(
     app_package: &str,
     event: &str,
@@ -450,6 +475,7 @@ fn build_app_broadcast_cmd(
     title: &str,
     body: &str,
     ts_ms: u64,
+    meta: &NotifyMeta,
 ) -> std::process::Command {
     let mut cmd = std::process::Command::new(CMD_BIN);
     let component = format!("{app_package}{ALERT_RECEIVER_SUFFIX}");
@@ -484,6 +510,27 @@ fn build_app_broadcast_cmd(
         "ts",
         &ts_str,
     ]);
+    if let Some(ref reason) = meta.reason {
+        cmd.args(["--es", "reason", reason]);
+    }
+    if let Some(pid) = meta.pid {
+        cmd.args(["--es", "pid", &pid.to_string()]);
+    }
+    if let Some(old_uid) = meta.old_uid {
+        cmd.args(["--es", "old_uid", &old_uid.to_string()]);
+    }
+    if let Some(new_uid) = meta.new_uid {
+        cmd.args(["--es", "new_uid", &new_uid.to_string()]);
+    }
+    if let Some(ref comm) = meta.comm {
+        cmd.args(["--es", "comm", comm]);
+    }
+    if let Some(ref exe) = meta.exe {
+        cmd.args(["--es", "exe", exe]);
+    }
+    if let Some(ref extra_path) = meta.extra_path {
+        cmd.args(["--es", "extra_path", extra_path]);
+    }
     cmd
 }
 
@@ -539,7 +586,10 @@ mod tests {
     #[test]
     fn classifies_app_broadcast_outcomes() {
         assert_eq!(
-            classify_broadcast_output(true, "Broadcasting: Intent {...}\nBroadcast completed: result=-1"),
+            classify_broadcast_output(
+                true,
+                "Broadcasting: Intent {...}\nBroadcast completed: result=-1"
+            ),
             BroadcastOutcome::Delivered
         );
         assert_eq!(
@@ -558,13 +608,48 @@ mod tests {
 
     #[test]
     fn fallback_handles_package_visibility_and_recheck() {
-        assert!(!should_fallback_to_shell(BroadcastOutcome::Delivered, true, false, false));
-        assert!(!should_fallback_to_shell(BroadcastOutcome::MutedByUser, true, false, false));
-        assert!(!should_fallback_to_shell(BroadcastOutcome::Unavailable, false, false, false));
-        assert!(!should_fallback_to_shell(BroadcastOutcome::Unavailable, false, true, false));
-        assert!(!should_fallback_to_shell(BroadcastOutcome::Unavailable, true, true, true));
-        assert!(should_fallback_to_shell(BroadcastOutcome::Unavailable, true, true, false));
-        assert!(should_fallback_to_shell(BroadcastOutcome::Unavailable, true, false, false));
+        assert!(!should_fallback_to_shell(
+            BroadcastOutcome::Delivered,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_fallback_to_shell(
+            BroadcastOutcome::MutedByUser,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_fallback_to_shell(
+            BroadcastOutcome::Unavailable,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_fallback_to_shell(
+            BroadcastOutcome::Unavailable,
+            false,
+            true,
+            false
+        ));
+        assert!(!should_fallback_to_shell(
+            BroadcastOutcome::Unavailable,
+            true,
+            true,
+            true
+        ));
+        assert!(should_fallback_to_shell(
+            BroadcastOutcome::Unavailable,
+            true,
+            true,
+            false
+        ));
+        assert!(should_fallback_to_shell(
+            BroadcastOutcome::Unavailable,
+            true,
+            false,
+            false
+        ));
 
         assert!(is_enabled_package_in_list(
             "package:com.credguard.app\n",

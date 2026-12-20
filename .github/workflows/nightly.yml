@@ -1,0 +1,296 @@
+name: Nightly & Canary Builds
+
+on:
+  schedule:
+    # 02:00 UTC+8 (18:00 UTC) circadian build for [M] Melatonin (Nightly)
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Rolling pre-release channel: [M] Melatonin (Nightly) or [C] Cortisol (Canary)"
+        required: false
+        default: "M (Melatonin / Nightly)"
+        type: choice
+        options:
+          - "M (Melatonin / Nightly)"
+          - "C (Cortisol / Canary)"
+      publish_release:
+        description: "Publish/refresh GitHub Pre-release (uncheck to build Actions artifact only)"
+        required: false
+        default: true
+        type: boolean
+      force:
+        description: "Build even if HEAD matches the existing rolling tag commit"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: rolling-${{ inputs.channel || 'M' }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  BPF_LINKER_VERSION: "v0.13.0"
+
+jobs:
+  rolling-build:
+    name: Build & Publish Rolling Pre-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Check if new commits exist since last rolling build
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_CHANNEL: ${{ inputs.channel || 'M (Melatonin / Nightly)' }}
+          INPUT_FORCE: ${{ inputs.force && 'true' || 'false' }}
+        run: |
+          if printf '%s' "$INPUT_CHANNEL" | grep -qiE '^C|cortisol|canary'; then
+            ROLLING="canary"
+          else
+            ROLLING="nightly"
+          fi
+          echo "rolling=${ROLLING}" >> "$GITHUB_OUTPUT"
+
+          HEAD_SHA="$(git rev-parse HEAD)"
+          TAG_SHA="$(git rev-list -n 1 "refs/tags/${ROLLING}" 2>/dev/null || true)"
+          echo "HEAD=${HEAD_SHA}, refs/tags/${ROLLING}=${TAG_SHA:-<none>}"
+
+          if [ "$EVENT_NAME" = "schedule" ] && [ "$INPUT_FORCE" != "true" ] && [ -n "$TAG_SHA" ] && [ "$HEAD_SHA" = "$TAG_SHA" ]; then
+            echo "No new commits on main since last ${ROLLING} build; skipping."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve Neuro-Channel rolling metadata & sync versions
+        id: meta
+        if: steps.gate.outputs.should_run == 'true'
+        env:
+          ROLLING: ${{ steps.gate.outputs.rolling }}
+        run: |
+          python3 scripts/neuro_channel.py resolve \
+            --rolling "$ROLLING" \
+            --sync-files \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Verify Rust toolchain & install aarch64 musl target
+        if: steps.gate.outputs.should_run == 'true'
+        run: |
+          rustup show active-toolchain
+          rustup target add aarch64-unknown-linux-musl
+
+      - name: Cache prebuilt bpf-linker ${{ env.BPF_LINKER_VERSION }}
+        if: steps.gate.outputs.should_run == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/credguard-tools
+          key: bpf-linker-linux-x86_64-${{ env.BPF_LINKER_VERSION }}
+
+      - name: Install bpf-linker ${{ env.BPF_LINKER_VERSION }}
+        if: steps.gate.outputs.should_run == 'true'
+        run: |
+          mkdir -p "$HOME/.cache/credguard-tools" "$HOME/.cargo/bin"
+          CACHED_BIN="$HOME/.cache/credguard-tools/bpf-linker-${BPF_LINKER_VERSION}"
+          if [ ! -x "$CACHED_BIN" ]; then
+            if ! command -v zstd >/dev/null 2>&1; then
+              sudo apt-get update && sudo apt-get install -y zstd
+            fi
+            URL="https://github.com/aya-rs/bpf-linker/releases/download/${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+            curl -fsSL "$URL" -o /tmp/bpf-linker.tar.zst
+            TMP_EXTRACT="$(mktemp -d)"
+            tar --zstd -xf /tmp/bpf-linker.tar.zst -C "$TMP_EXTRACT"
+            BIN_FOUND="$(find "$TMP_EXTRACT" -type f -name bpf-linker | head -n 1)"
+            [ -n "$BIN_FOUND" ] || { echo "::error::bpf-linker binary not found in archive"; exit 1; }
+            install -m 0755 "$BIN_FOUND" "$CACHED_BIN"
+            rm -rf "$TMP_EXTRACT" /tmp/bpf-linker.tar.zst
+          fi
+          install -m 0755 "$CACHED_BIN" "$HOME/.cargo/bin/bpf-linker"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Cargo rolling build artifacts
+        if: steps.gate.outputs.should_run == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "backend-rolling"
+          workspaces: |
+            .
+            credguard-ebpf
+
+      - name: Run Rust unit tests & build eBPF + daemon + probe
+        if: steps.gate.outputs.should_run == 'true'
+        env:
+          CREDGUARD_VERSION: ${{ steps.meta.outputs.semver_version }}
+          CREDGUARD_CHANNEL_BADGE: ${{ steps.meta.outputs.channel_badge }}
+        run: |
+          cargo test --workspace
+          bash ./build.sh --build-probe --target musl
+
+      - name: Set up JDK 21
+        if: steps.gate.outputs.should_run == 'true'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle cache
+        if: steps.gate.outputs.should_run == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare optional Android release signing keystore
+        if: steps.gate.outputs.should_run == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            KS_FILE="$RUNNER_TEMP/credguard-rolling.keystore"
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KS_FILE"
+            chmod 600 "$KS_FILE"
+            echo "ANDROID_KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Android APKs
+        if: steps.gate.outputs.should_run == 'true'
+        working-directory: android
+        env:
+          CREDGUARD_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          CREDGUARD_VERSION_NAME: ${{ steps.meta.outputs.cargo_version }}
+          CREDGUARD_CHANNEL_BADGE: ${{ steps.meta.outputs.channel_badge }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease :probe:assembleRelease
+
+      - name: Clean up temporary Android keystore
+        if: always()
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_PATH:-}" ] && [ -f "$ANDROID_KEYSTORE_PATH" ]; then
+            shred -u "$ANDROID_KEYSTORE_PATH" 2>/dev/null || rm -f "$ANDROID_KEYSTORE_PATH"
+          fi
+
+      - name: Verify security gates, package dist & compose rolling release notes
+        if: steps.gate.outputs.should_run == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          SEMVER_VERSION: ${{ steps.meta.outputs.semver_version }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          CHANNEL_CODE: ${{ steps.meta.outputs.channel_code }}
+          REPO: ${{ github.repository }}
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          AAPT2="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -type f -name aapt2 2>/dev/null | sort -V | tail -n 1)"
+          APP_APK="android/app/build/outputs/apk/release/app-release.apk"
+          PROBE_APK="android/probe/build/outputs/apk/release/probe-release.apk"
+
+          if "$AAPT2" dump permissions "$APP_APK" | grep -q 'android.permission.INTERNET'; then
+            echo "::error::SECURITY GATE FAILED: com.credguard.app declares android.permission.INTERNET!"
+            exit 1
+          fi
+
+          python3 - "$PROBE_APK" <<'PY'
+          import struct, sys, zipfile
+          apk = sys.argv[1]
+          target = "lib/arm64-v8a/libprobe_bin.so"
+          with zipfile.ZipFile(apk, "r") as zf:
+              info = zf.getinfo(target)
+              if info.file_size <= 64:
+                  raise SystemExit(f"{target} inside {apk} is too small ({info.file_size} bytes)")
+              hdr = zf.read(target)[:20]
+              if hdr[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", hdr, 18)[0] != 183:
+                  raise SystemExit(f"{target} inside {apk} is not a 64-bit little-endian ARM64 ELF")
+          PY
+
+          if ! "$AAPT2" dump xmltree "$PROBE_APK" --file AndroidManifest.xml | grep -Eq 'extractNativeLibs.*=(true|\(type 0x12\)0xffffffff)'; then
+            echo "::error::$PROBE_APK must set android:extractNativeLibs=true (useLegacyPackaging=true)!"
+            exit 1
+          fi
+
+          cp "$APP_APK" "dist/credguard-app-${SEMVER_VERSION}-release.apk"
+          cp "$PROBE_APK" "dist/credguard-probe-${SEMVER_VERSION}-release.apk"
+          (
+            cd dist
+            sha256sum \
+              "credguard-${SEMVER_VERSION}.zip" \
+              "credguard-app-${SEMVER_VERSION}-release.apk" \
+              "credguard-probe-${SEMVER_VERSION}-release.apk" > SHA256SUMS.txt
+          )
+
+          python3 scripts/neuro_channel.py notes \
+            --tag "$RELEASE_TAG" \
+            --semver "$SEMVER_VERSION" \
+            --version-code "$VERSION_CODE" \
+            --channel "$CHANNEL_CODE" \
+            --repo "$REPO" \
+            --dist-dir dist \
+            --out dist/RELEASE_NOTES.md
+
+      - name: Upload rolling build artifact
+        if: steps.gate.outputs.should_run == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: credguard-${{ steps.meta.outputs.channel_slug }}-${{ steps.meta.outputs.semver_version }}
+          path: |
+            dist/credguard-*.zip
+            dist/credguard-app-*-release.apk
+            dist/credguard-probe-*-release.apk
+            dist/SHA256SUMS.txt
+            dist/RELEASE_NOTES.md
+          retention-days: 14
+
+      - name: Publish or refresh rolling Pre-release
+        if: >-
+          steps.gate.outputs.should_run == 'true' &&
+          (github.event_name == 'schedule' || inputs.publish_release == true)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ROLLING_TAG: ${{ steps.meta.outputs.release_tag }}
+          SEMVER_VERSION: ${{ steps.meta.outputs.semver_version }}
+          RELEASE_TITLE: ${{ steps.meta.outputs.release_title }}
+          REPO: ${{ github.repository }}
+        run: |
+          ASSETS=(
+            "dist/credguard-${SEMVER_VERSION}.zip"
+            "dist/credguard-app-${SEMVER_VERSION}-release.apk"
+            "dist/credguard-probe-${SEMVER_VERSION}-release.apk"
+            "dist/SHA256SUMS.txt"
+          )
+
+          TARGET_TAG="$ROLLING_TAG"
+          if gh release view "$ROLLING_TAG" >/dev/null 2>&1; then
+            # Attempt rolling replacement; if Immutable Releases blocks deletion, fall back to dated SemVer tag
+            if gh release delete "$ROLLING_TAG" --yes --cleanup-tag; then
+              echo "Removed previous rolling ${ROLLING_TAG} pre-release."
+            else
+              echo "::warning::Cannot replace rolling tag ${ROLLING_TAG} (likely Immutable Releases enabled); falling back to dated SemVer tag ${SEMVER_VERSION}."
+              TARGET_TAG="$SEMVER_VERSION"
+            fi
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$TARGET_TAG" HEAD
+          git push origin "refs/tags/${TARGET_TAG}" --force
+
+          gh release create "$TARGET_TAG" \
+            "${ASSETS[@]}" \
+            --draft \
+            --prerelease \
+            --title "$RELEASE_TITLE" \
+            --notes-file dist/RELEASE_NOTES.md
+
+          gh release edit "$TARGET_TAG" \
+            --draft=false \
+            --prerelease \
+            --latest=false

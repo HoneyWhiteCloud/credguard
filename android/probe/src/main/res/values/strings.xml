@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CredGuard Probe</string>
+    <string name="probe_status_ready">Ready (%1$s)</string>
+    <string name="probe_status_missing">Missing/Not executable: %1$s</string>
+    <string name="probe_bin_label">Probe binary: %1$s</string>
+    <string name="probe_desc">Harmless test probe: invokes syscall entrypoints or 127.0.0.1 loopback kTLS from a regular app sandbox (uid &gt;= 10000) to verify CredGuard without exploiting vulnerabilities or modifying system files.</string>
+    <string name="probe_btn_run_all">Run All Tests (Isolated Subprocesses)</string>
+    <string name="probe_btn_ktls">kTLS Attach (CRITICAL)</string>
+    <string name="probe_btn_su">Try su -c id (Escalation)</string>
+    <string name="probe_log_title">Execution Log</string>
+    <string name="probe_btn_clear">Clear Output</string>
+    <string name="probe_log_hint_cleared">Tap a button above to trigger real syscalls…</string>
+    <string name="probe_log_hint_ready">Ready. Tap a button above to trigger real syscalls or escalation probes…</string>
+    <string name="probe_log_batch_start">=== Starting full harmless probe batch (isolated subprocesses) ===</string>
+    <string name="probe_err_missing_bin">[%1$s] ERROR: Executable probe not found at %2$s</string>
+    <string name="probe_note_seccomp"> (SIGSYS: blocked by Android seccomp; kernel entrypoint still observed by probe)</string>
+</resources>

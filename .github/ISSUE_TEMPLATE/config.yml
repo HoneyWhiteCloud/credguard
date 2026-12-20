@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 📦 查看发布版本 / Releases (Neuro-Channel)
+    url: https://github.com/HoneyWhiteCloud/credguard/releases
+    about: 查看 [E] 内啡肽稳定版、[D] 多巴胺预览版及 [M] 褪黑素每日构建

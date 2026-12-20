@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalLayoutApi::class)
+@file:OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 
 package com.credguard.app.ui.screens
 
@@ -32,16 +32,20 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -51,6 +55,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,13 +65,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.credguard.app.R
 import com.credguard.app.data.AppInfoResolver
 import com.credguard.app.data.EventRecord
 import com.credguard.app.data.ResolvedAppInfo
+import com.credguard.app.data.allowSourceLabelRes
 import com.credguard.app.ui.CredGuardUiState
 import com.credguard.app.ui.EventFilter
 import com.credguard.app.ui.LogSourceTab
@@ -93,9 +101,10 @@ fun LogsScreen(
     onToggleHideSuppressed: (Boolean) -> Unit,
     onSearchChange: (String) -> Unit,
     onRefresh: () -> Unit,
+    onOpenExportSheet: () -> Unit,
     onRequestClearEvents: () -> Unit,
     onCopyText: (String, String) -> Unit,
-    onQuickAllowUid: (Int) -> Unit,
+    onAllowUidNow: (Int) -> Unit,
 ) {
     val q = state.searchQuery.trim().lowercase(Locale.getDefault())
     val filteredEvents = remember(state.events, state.resolvedApps, state.eventFilter, state.hideSuppressed, q) {
@@ -137,202 +146,220 @@ fun LogsScreen(
     var expandedKey by remember { mutableStateOf<String?>(null) }
     var expandedAppUid by remember { mutableStateOf<Int?>(null) }
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+    PullToRefreshBox(
+        isRefreshing = state.refreshingLogs,
+        onRefresh = onRefresh,
+        modifier = Modifier.fillMaxSize(),
     ) {
-        item { Spacer(modifier = Modifier.height(4.dp)) }
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item { Spacer(modifier = Modifier.height(4.dp)) }
 
-        item {
-            ElevatedCard(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.elevatedCardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                ),
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        LogSourceTab.entries.forEachIndexed { index, tab ->
-                            SegmentedButton(
-                                selected = state.logSource == tab,
-                                onClick = { onSelectLogSource(tab) },
-                                shape = SegmentedButtonDefaults.itemShape(index = index, count = LogSourceTab.entries.size),
-                            ) {
-                                val text = when (tab) {
-                                    LogSourceTab.EVENTS -> "${tab.label} (${state.events.size})"
-                                    LogSourceTab.BY_APP -> tab.label
-                                    LogSourceTab.DAEMON -> tab.label
+            item {
+                ElevatedCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.elevatedCardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ),
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            LogSourceTab.entries.forEachIndexed { index, tab ->
+                                SegmentedButton(
+                                    selected = state.logSource == tab,
+                                    onClick = { onSelectLogSource(tab) },
+                                    shape = SegmentedButtonDefaults.itemShape(index = index, count = LogSourceTab.entries.size),
+                                ) {
+                                    val text = when (tab) {
+                                        LogSourceTab.EVENTS -> stringResource(tab.labelRes, state.events.size)
+                                        LogSourceTab.BY_APP, LogSourceTab.DAEMON -> stringResource(tab.labelRes)
+                                    }
+                                    Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
-                                Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
-                    }
 
-                    Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = onRefresh,
-                            modifier = Modifier.weight(1f).pressScale(),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("刷新")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                val payload = if (state.logSource != LogSourceTab.DAEMON) {
-                                    filteredEvents.joinToString("\n") { it.rawJson }
-                                } else {
-                                    state.daemonLog
-                                }
-                                onCopyText("CredGuard 日志", payload)
-                            },
-                            modifier = Modifier.weight(1f).pressScale(),
-                        ) {
-                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("复制")
-                        }
-                        if (state.logSource != LogSourceTab.DAEMON) {
-                            OutlinedButton(
-                                onClick = onRequestClearEvents,
+                            FilledTonalButton(
+                                onClick = onOpenExportSheet,
                                 enabled = state.busyMessage == null,
                                 modifier = Modifier.weight(1f).pressScale(state.busyMessage == null),
                             ) {
-                                Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.FolderZip, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("清空")
+                                Text(stringResource(R.string.action_export), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val payload = if (state.logSource != LogSourceTab.DAEMON) {
+                                        filteredEvents.joinToString("\n") { it.rawJson }
+                                    } else {
+                                        state.daemonLog
+                                    }
+                                    onCopyText("CredGuard Logs", payload)
+                                },
+                                modifier = Modifier.weight(1f).pressScale(),
+                            ) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(stringResource(R.string.action_copy), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            if (state.logSource != LogSourceTab.DAEMON) {
+                                OutlinedButton(
+                                    onClick = onRequestClearEvents,
+                                    enabled = state.busyMessage == null,
+                                    modifier = Modifier.weight(1f).pressScale(state.busyMessage == null),
+                                ) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(stringResource(R.string.action_clear), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = state.logSource != LogSourceTab.DAEMON,
+                            enter = fadeIn(tween(180)) + expandVertically(),
+                            exit = fadeOut(tween(140)) + shrinkVertically(),
+                        ) {
+                            Column {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    for (filter in EventFilter.entries) {
+                                        FilterChip(
+                                            selected = state.eventFilter == filter,
+                                            onClick = { onSetFilter(filter) },
+                                            label = { Text(stringResource(filter.labelRes)) },
+                                        )
+                                    }
+                                    FilterChip(
+                                        selected = state.hideSuppressed,
+                                        onClick = { onToggleHideSuppressed(!state.hideSuppressed) },
+                                        label = { Text(stringResource(R.string.filter_hide_suppressed)) },
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.height(4.dp))
+                                OutlinedTextField(
+                                    value = state.searchQuery,
+                                    onValueChange = onSearchChange,
+                                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                                    trailingIcon = {
+                                        if (state.searchQuery.isNotEmpty()) {
+                                            IconButton(onClick = { onSearchChange("") }) {
+                                                Icon(
+                                                    Icons.Rounded.Close,
+                                                    contentDescription = stringResource(R.string.action_clear_search),
+                                                )
+                                            }
+                                        }
+                                    },
+                                    placeholder = { Text(stringResource(R.string.search_logs_placeholder)) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
                             }
                         }
                     }
+                }
+            }
 
-                    AnimatedVisibility(
-                        visible = state.logSource != LogSourceTab.DAEMON,
-                        enter = fadeIn(tween(180)) + expandVertically(),
-                        exit = fadeOut(tween(140)) + shrinkVertically(),
-                    ) {
-                        Column {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                for (filter in EventFilter.entries) {
-                                    FilterChip(
-                                        selected = state.eventFilter == filter,
-                                        onClick = { onSetFilter(filter) },
-                                        label = { Text(filter.label) },
-                                    )
-                                }
-                                FilterChip(
-                                    selected = state.hideSuppressed,
-                                    onClick = { onToggleHideSuppressed(!state.hideSuppressed) },
-                                    label = { Text("隐藏白名单放行") },
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.height(6.dp))
-                            OutlinedTextField(
-                                value = state.searchQuery,
-                                onValueChange = onSearchChange,
-                                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                                placeholder = { Text("搜索应用名、包名、进程名、UID、路径...") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
+            when {
+                state.logSource == LogSourceTab.DAEMON -> {
+                    item {
+                        ElevatedCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(18.dp),
+                            colors = CardDefaults.elevatedCardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+                            ),
+                        ) {
+                            Text(
+                                text = state.daemonLog.ifBlank { stringResource(R.string.daemon_log_empty) },
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier
+                                    .padding(14.dp)
+                                    .horizontalScroll(rememberScrollState()),
                             )
                         }
                     }
                 }
-            }
-        }
 
-        when {
-            state.logSource == LogSourceTab.DAEMON -> {
-                item {
-                    ElevatedCard(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(18.dp),
-                        colors = CardDefaults.elevatedCardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
-                        ),
-                    ) {
-                        Text(
-                            text = state.daemonLog.ifBlank { "daemon.log 暂无内容" },
-                            fontFamily = FontFamily.Monospace,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier
-                                .padding(14.dp)
-                                .horizontalScroll(rememberScrollState()),
+                filteredEvents.isEmpty() -> {
+                    item {
+                        ElevatedCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(18.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.logs_empty),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(18.dp),
+                            )
+                        }
+                    }
+                }
+
+                state.logSource == LogSourceTab.BY_APP -> {
+                    items(
+                        items = groupedByApp,
+                        key = { "app_${it.uid}" },
+                    ) { group ->
+                        AppGroupCard(
+                            group = group,
+                            expanded = expandedAppUid == group.uid,
+                            onToggleExpand = {
+                                expandedAppUid = if (expandedAppUid == group.uid) null else group.uid
+                            },
+                            onAllowUidNow = onAllowUidNow,
+                            modifier = Modifier.animateItem(),
+                        )
+                    }
+                }
+
+                else -> {
+                    itemsIndexed(
+                        items = filteredEvents,
+                        key = { idx, ev -> "${ev.unixTsMs}:${ev.pid ?: 0}:${ev.event}:$idx" },
+                    ) { idx, ev ->
+                        val itemKey = "${ev.unixTsMs}:${ev.pid ?: 0}:${ev.event}:$idx"
+                        val appInfo = ev.oldUid?.let { state.resolvedApps[it] ?: AppInfoResolver.getCachedInfo(it) }
+                        val appIcon = ev.oldUid?.let { AppInfoResolver.getIcon(it) }
+                        EventCard(
+                            ev = ev,
+                            appInfo = appInfo,
+                            appIcon = appIcon,
+                            expanded = expandedKey == itemKey,
+                            onToggleExpand = {
+                                expandedKey = if (expandedKey == itemKey) null else itemKey
+                            },
+                            onCopyJson = { onCopyText("CredGuard Event JSON", ev.rawJson) },
+                            onAllowUidNow = onAllowUidNow,
+                            modifier = Modifier.animateItem(),
                         )
                     }
                 }
             }
 
-            filteredEvents.isEmpty() -> {
-                item {
-                    ElevatedCard(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(18.dp),
-                    ) {
-                        Text(
-                            text = "当前筛选条件下暂无事件记录。",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(18.dp),
-                        )
-                    }
-                }
-            }
-
-            state.logSource == LogSourceTab.BY_APP -> {
-                items(
-                    items = groupedByApp,
-                    key = { "app_${it.uid}" },
-                ) { group ->
-                    AppGroupCard(
-                        group = group,
-                        expanded = expandedAppUid == group.uid,
-                        onToggleExpand = {
-                            expandedAppUid = if (expandedAppUid == group.uid) null else group.uid
-                        },
-                        onQuickAllowUid = onQuickAllowUid,
-                        modifier = Modifier.animateItem(),
-                    )
-                }
-            }
-
-            else -> {
-                itemsIndexed(
-                    items = filteredEvents,
-                    key = { idx, ev -> "${ev.unixTsMs}:${ev.pid ?: 0}:${ev.event}:$idx" },
-                ) { idx, ev ->
-                    val itemKey = "${ev.unixTsMs}:${ev.pid ?: 0}:${ev.event}:$idx"
-                    val appInfo = ev.oldUid?.let { state.resolvedApps[it] ?: AppInfoResolver.getCachedInfo(it) }
-                    val appIcon = ev.oldUid?.let { AppInfoResolver.getIcon(it) }
-                    EventCard(
-                        ev = ev,
-                        appInfo = appInfo,
-                        appIcon = appIcon,
-                        expanded = expandedKey == itemKey,
-                        onToggleExpand = {
-                            expandedKey = if (expandedKey == itemKey) null else itemKey
-                        },
-                        onCopyJson = { onCopyText("CredGuard 事件 JSON", ev.rawJson) },
-                        onQuickAllowUid = onQuickAllowUid,
-                        modifier = Modifier.animateItem(),
-                    )
-                }
-            }
+            item { Spacer(modifier = Modifier.height(20.dp)) }
         }
-
-        item { Spacer(modifier = Modifier.height(if (state.isDirty) 88.dp else 16.dp)) }
     }
 }
 
@@ -341,7 +368,7 @@ private fun AppGroupCard(
     group: AppEventGroup,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
-    onQuickAllowUid: (Int) -> Unit,
+    onAllowUidNow: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val icon = if (group.uid >= 0) AppInfoResolver.getIcon(group.uid) else null
@@ -376,7 +403,7 @@ private fun AppGroupCard(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = group.info?.label ?: if (group.uid >= 0) "UID ${group.uid}" else "系统事件",
+                        text = group.info?.label ?: if (group.uid >= 0) "UID ${group.uid}" else stringResource(R.string.app_label_system_event),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -406,7 +433,7 @@ private fun AppGroupCard(
                             color = MaterialTheme.colorScheme.error,
                         ) {
                             Text(
-                                text = "${group.criticalCount} 高危",
+                                text = stringResource(R.string.badge_critical_count, group.criticalCount),
                                 style = MaterialTheme.typography.labelSmall.merge(TabularTextStyle),
                                 color = MaterialTheme.colorScheme.onError,
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
@@ -493,7 +520,7 @@ private fun AppGroupCard(
                                 }
                                 val detail = buildString {
                                     ev.comm?.let { append("$it ") }
-                                    if (ev.oldUid != null && ev.newUid != null) append("UID ${ev.oldUid}->${ev.newUid} ")
+                                    if (ev.oldUid != null && ev.newUid != null) append("UID ${ev.oldUid}→${ev.newUid} ")
                                     ev.reason?.let { append("· $it ") }
                                     ev.proc?.exe?.let { append("· $it") }
                                 }.trim()
@@ -512,7 +539,7 @@ private fun AppGroupCard(
 
                     if (group.events.size > 25) {
                         Text(
-                            text = "仅展示最近 25 条，共 ${group.events.size} 条记录",
+                            text = stringResource(R.string.timeline_truncated, group.events.size),
                             style = MaterialTheme.typography.labelSmall.merge(TabularTextStyle),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(top = 6.dp),
@@ -527,8 +554,8 @@ private fun AppGroupCard(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.End,
                         ) {
-                            TextButton(onClick = { onQuickAllowUid(group.uid) }) {
-                                Text("放行 UID ${group.uid}")
+                            TextButton(onClick = { onAllowUidNow(group.uid) }) {
+                                Text(stringResource(R.string.btn_allow_uid_now, group.uid))
                             }
                         }
                     }
@@ -546,7 +573,7 @@ private fun EventCard(
     expanded: Boolean,
     onToggleExpand: () -> Unit,
     onCopyJson: () -> Unit,
-    onQuickAllowUid: (Int) -> Unit,
+    onAllowUidNow: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val isCritical = ev.severity == "critical"
@@ -595,8 +622,12 @@ private fun EventCard(
                         )
                     }
                     ev.reason?.let { BadgePill(it) }
-                    if (ev.suppressed) BadgePill("白名单放行")
-                    ev.suppressedRepeats?.let { BadgePill("+$it 合并") }
+                    if (ev.suppressed) {
+                        BadgePill(stringResource(allowSourceLabelRes(ev.allowSource)))
+                    }
+                    ev.suppressedRepeats?.let {
+                        BadgePill(stringResource(R.string.badge_repeats, it))
+                    }
                 }
 
                 Icon(
@@ -633,7 +664,7 @@ private fun EventCard(
                     }
                     val subLine = buildString {
                         append(formatDateTime(ev.unixTsMs))
-                        ev.pid?.let { append(" · PID $it (${ev.comm ?: "?"}) · UID ${ev.oldUid}->${ev.newUid}") }
+                        ev.pid?.let { append(" · PID $it (${ev.comm ?: "?"}) · UID ${ev.oldUid}→${ev.newUid}") }
                         if (ev.pid == null && ev.integrity != null) append(" · ${ev.integrity.path}")
                     }
                     Text(
@@ -674,7 +705,7 @@ private fun EventCard(
                         DetailLine("notable_fds", notableFds.joinToString(", "))
                     }
                     ev.integrity?.let {
-                        DetailLine("SHA-256", "${it.expectedSha256.take(16)}… -> ${it.actualSha256.take(16)}…")
+                        DetailLine("SHA-256", "${it.expectedSha256.take(16)}… → ${it.actualSha256.take(16)}…")
                     }
 
                     Row(
@@ -682,14 +713,14 @@ private fun EventCard(
                         horizontalArrangement = Arrangement.End,
                     ) {
                         if (isEscalation && !ev.suppressed && ev.oldUid != null && ev.oldUid > 0) {
-                            TextButton(onClick = { onQuickAllowUid(ev.oldUid) }) {
-                                Text("放行 UID ${ev.oldUid}")
+                            TextButton(onClick = { onAllowUidNow(ev.oldUid) }) {
+                                Text(stringResource(R.string.btn_allow_uid_now, ev.oldUid))
                             }
                         }
                         TextButton(onClick = onCopyJson) {
                             Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("复制 JSON")
+                            Text(stringResource(R.string.btn_copy_json))
                         }
                     }
                 }

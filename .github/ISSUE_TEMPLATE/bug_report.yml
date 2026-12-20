@@ -1,0 +1,94 @@
+name: 🐛 Bug 反馈 / Bug Report
+description: 提交 eBPF 探针异常、Root 管理器误报、增强模式检测、控制端 App 或通知唤醒问题 / Report eBPF daemon, whitelist, app UI, or alert issues
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！为快速定位内核与 Root 管理器差异，请尽量完整填写下方环境信息。
+        > 💡 **快捷提示**：可直接在 **CredGuard App → 总览 / 日志 → 导出诊断日志（`.zip`）**，脱敏后附在下方评论或折叠块中（含 `module.prop`、配置摘要、`daemon.log`、`events.jsonl` 与自动放行清单）。
+
+  - type: input
+    id: version_channel
+    attributes:
+      label: 模块与 App 版本（含通道徽章）/ Module & App Version
+      description: 请填写版本号与 Neuro-Channel 通道代号（[A]/[C]/[M]/[D]/[E]/[S]）
+      placeholder: "v0.4.0-beta.1 [D] (Module + App)"
+    validations:
+      required: true
+
+  - type: input
+    id: device_model
+    attributes:
+      label: 设备型号与处理器 / Device Model & SoC
+      placeholder: "OnePlus 13 (Snapdragon 8 Elite) / Pixel 9 Pro"
+    validations:
+      required: true
+
+  - type: input
+    id: android_rom
+    attributes:
+      label: Android 版本与 ROM / Android & ROM Version
+      placeholder: "Android 15 (SDK 35) / ColorOS 15"
+    validations:
+      required: true
+
+  - type: input
+    id: kernel_version
+    attributes:
+      label: 内核版本与页大小 / Kernel Version & Page Size
+      description: 可通过 `uname -r` 查看，并注明是否为 GKI / 自编译内核或 16KB 页大小镜像
+      placeholder: "6.6.50-android15-8-gxxxx (4KB / 16KB)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: root_solution
+    attributes:
+      label: Root 方案 / Root Solution
+      options:
+        - KernelSU
+        - KernelSU Next
+        - BakaSU (动态管理器 / Dynamic Manager)
+        - SukiSU / SukiSU-Ultra
+        - APatch
+        - Magisk (Official)
+        - Magisk Alpha / Kitsune
+        - Other (请在下方补充)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: affected_component
+    attributes:
+      label: 问题所属模块 / Affected Component
+      options:
+        - eBPF 探针加载 / 守护进程崩溃 (eBPF Daemon)
+        - Root 管理器或已授权 Root 应用误报 (Auto-Allow / Whitelist)
+        - 增强模式或 SELinux 侧信道检测 (Enhanced Mode / SELinux)
+        - 原生控制端 App 界面、配置保存或日志导出 (Control App)
+        - 高危告警广播唤醒 / Shell 兜底通知 (Alert Wakeup)
+        - 靶机 App 验证异常 (Probe App)
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps_to_reproduce
+    attributes:
+      label: 复现步骤与实际表现 / Steps to Reproduce & Actual Behavior
+      placeholder: |
+        1. 刷入模块并安装控制端 App；
+        2. 执行某操作后……
+        3. 预期行为 vs 实际表现：……
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostic_logs
+    attributes:
+      label: 诊断日志与环境输出 / Diagnostic Logs
+      description: 请粘贴 `credguard --check-env`、相关 `daemon.log` / `events.jsonl` 片段，或直接拖拽上传 App 导出的诊断 ZIP
+      render: text
+    validations:
+      required: false

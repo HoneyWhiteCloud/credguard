@@ -10,8 +10,8 @@ use aya_ebpf::{
     programs::{ProbeContext, RetProbeContext, TracePointContext},
 };
 use credguard_common::{
-    UidFilter, CFG_IDX_FLAGS, CFG_IDX_TARGET_UID_MAX, CFG_IDX_UID_MAX, CFG_IDX_UID_MIN,
-    CFG_LEN, Event, EventKind, MAX_COMM_LEN,
+    Event, EventKind, UidFilter, CFG_IDX_FLAGS, CFG_IDX_TARGET_UID_MAX, CFG_IDX_UID_MAX,
+    CFG_IDX_UID_MIN, CFG_LEN, MAX_COMM_LEN,
 };
 
 #[link_section = "license"]
@@ -88,8 +88,8 @@ fn check_and_update_uid(kind: EventKind) {
     let uid = uid_gid as u32;
     let gid = (uid_gid >> 32) as u32;
 
-    let prev_uid = unsafe { PID_UID.get(&tid).copied() }
-        .or_else(|| unsafe { PID_UID.get(&tgid).copied() });
+    let prev_uid =
+        unsafe { PID_UID.get(&tid).copied() }.or_else(|| unsafe { PID_UID.get(&tgid).copied() });
 
     match prev_uid {
         Some(old_uid) => {

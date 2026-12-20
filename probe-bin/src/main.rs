@@ -148,7 +148,9 @@ mod linux_probe {
 }
 
 fn main() {
-    let op = std::env::args().nth(1).unwrap_or_else(|| "help".to_string());
+    let op = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "help".to_string());
     if op == "help" || op == "--help" || op == "-h" {
         println!(
             "Usage: probe-bin <ktls|memfd|userfaultfd|ptrace|splice|bpf|unshare|perf|io_uring>"

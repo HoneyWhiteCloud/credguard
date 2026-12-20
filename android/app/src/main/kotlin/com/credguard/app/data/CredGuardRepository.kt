@@ -1,7 +1,20 @@
 package com.credguard.app.data
 
+import android.content.Context
+import android.os.Build
 import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 object CredGuardRepository {
     private const val DATA_DIR = "/data/adb/credguard"
@@ -9,6 +22,7 @@ object CredGuardRepository {
     private const val BIN = "$MOD_DIR/bin/credguard"
     private const val CONFIG_TOML = "$DATA_DIR/config.toml"
     private const val EVENTS_LOG = "$DATA_DIR/events.jsonl"
+    private const val EVENTS_LOG_BACKUP = "$DATA_DIR/events.jsonl.1"
     private const val DAEMON_LOG = "$DATA_DIR/daemon.log"
     private const val BASELINE_JSON = "$DATA_DIR/baseline.json"
     private const val PID_FILE = "$DATA_DIR/credguard.pid"
@@ -63,7 +77,7 @@ object CredGuardRepository {
 
         val res = RootShell.exec(script, timeoutMs = 6_000L)
         if (res.exitCode != 0) {
-            error(res.stderr.ifBlank { "读取状态失败 (${res.exitCode})" })
+            error(res.stderr.ifBlank { "Status check failed (${res.exitCode})" })
         }
 
         val map = buildMap {
@@ -101,14 +115,22 @@ object CredGuardRepository {
     suspend fun fetchConfig(): CredGuardConfig {
         val res = RootShell.exec("\"$BIN\" --config \"$CONFIG_TOML\" --dump-config-json", timeoutMs = 6_000L)
         if (res.exitCode != 0) {
-            error(res.stderr.ifBlank { res.stdout.ifBlank { "读取配置失败 (${res.exitCode})" } })
+            error(res.stderr.ifBlank { res.stdout.ifBlank { "Config read failed (${res.exitCode})" } })
         }
         val start = res.stdout.indexOf('{')
         val end = res.stdout.lastIndexOf('}')
         if (start < 0 || end <= start) {
-            error("配置输出不是合法 JSON")
+            error("Invalid JSON config output")
         }
         return CredGuardConfig.fromJson(JSONObject(res.stdout.substring(start, end + 1)))
+    }
+
+    suspend fun fetchAutoAllowedEntries(): List<AutoAllowEntry> {
+        val res = RootShell.exec("\"$BIN\" --config \"$CONFIG_TOML\" --list-auto-allow-json", timeoutMs = 8_000L)
+        if (res.exitCode != 0) {
+            return emptyList()
+        }
+        return AutoAllowEntry.fromJsonArray(res.stdout)
     }
 
     suspend fun saveConfigAndReload(cfg: CredGuardConfig) {
@@ -126,7 +148,7 @@ object CredGuardRepository {
 
         val res = RootShell.exec(script, timeoutMs = 10_000L)
         if (res.exitCode != 0) {
-            error(res.stderr.ifBlank { res.stdout.ifBlank { "保存并重载失败 (${res.exitCode})" } })
+            error(res.stderr.ifBlank { res.stdout.ifBlank { "Save and reload failed (${res.exitCode})" } })
         }
     }
 
@@ -136,7 +158,7 @@ object CredGuardRepository {
             timeoutMs = 8_000L,
         )
         if (res.exitCode != 0) {
-            error(res.stderr.ifBlank { res.stdout.ifBlank { "启动/重启守护进程失败 (${res.exitCode})" } })
+            error(res.stderr.ifBlank { res.stdout.ifBlank { "Start/restart failed (${res.exitCode})" } })
         }
     }
 
@@ -184,16 +206,16 @@ object CredGuardRepository {
 
         val res = RootShell.exec(script, timeoutMs = 6_000L)
         if (res.exitCode != 0) {
-            error(res.stderr.ifBlank { "停止守护进程失败 (${res.exitCode})" })
+            error(res.stderr.ifBlank { "Stop daemon failed (${res.exitCode})" })
         }
     }
 
     suspend fun sendTestNotification(): String {
         val res = RootShell.exec("\"$BIN\" --config \"$CONFIG_TOML\" --test-notify", timeoutMs = 6_000L)
         if (res.exitCode != 0) {
-            error(res.stderr.ifBlank { res.stdout.ifBlank { "测试通知发送失败 (${res.exitCode})" } })
+            error(res.stderr.ifBlank { res.stdout.ifBlank { "Test notification failed (${res.exitCode})" } })
         }
-        return res.stdout.trim().ifEmpty { "测试通知已发送" }
+        return res.stdout.trim().ifEmpty { "OK" }
     }
 
     suspend fun resetBaseline() {
@@ -204,7 +226,7 @@ object CredGuardRepository {
         """.trimIndent()
         val res = RootShell.exec(script, timeoutMs = 8_000L)
         if (res.exitCode != 0) {
-            error(res.stderr.ifBlank { "重建基线失败 (${res.exitCode})" })
+            error(res.stderr.ifBlank { "Baseline rebuild failed (${res.exitCode})" })
         }
     }
 
@@ -220,7 +242,7 @@ object CredGuardRepository {
         """.trimIndent()
         val res = RootShell.exec(script, timeoutMs = 5_000L)
         if (res.exitCode != 0) {
-            error(res.stderr.ifBlank { "后台唤醒白名单设置失败 (${res.exitCode})" })
+            error(res.stderr.ifBlank { "Wake whitelist setup failed (${res.exitCode})" })
         }
     }
 
@@ -238,7 +260,7 @@ object CredGuardRepository {
         }
         val res = RootShell.exec(script, timeoutMs = 5_000L)
         if (res.exitCode != 0) {
-            error(res.stderr.ifBlank { "切换攻击面收敛失败 (${res.exitCode})" })
+            error(res.stderr.ifBlank { "Hardening toggle failed (${res.exitCode})" })
         }
     }
 
@@ -248,7 +270,7 @@ object CredGuardRepository {
             timeoutMs = 6_000L,
         )
         if (res.exitCode != 0) {
-            error(res.stderr.ifBlank { "读取事件日志失败 (${res.exitCode})" })
+            error(res.stderr.ifBlank { "Event log read failed (${res.exitCode})" })
         }
         return res.stdout
             .lineSequence()
@@ -259,19 +281,212 @@ object CredGuardRepository {
 
     suspend fun fetchDaemonLog(lines: Int = 120): String {
         val res = RootShell.exec(
-            "[ -f \"$DAEMON_LOG\" ] && tail -n $lines \"$DAEMON_LOG\" || echo 'daemon.log 暂无内容'",
+            "[ -f \"$DAEMON_LOG\" ] && tail -n $lines \"$DAEMON_LOG\" || true",
             timeoutMs = 6_000L,
         )
         if (res.exitCode != 0) {
-            error(res.stderr.ifBlank { "读取守护进程日志失败 (${res.exitCode})" })
+            error(res.stderr.ifBlank { "Daemon log read failed (${res.exitCode})" })
         }
         return res.stdout.trim()
     }
 
     suspend fun clearEvents() {
-        val res = RootShell.exec(": > \"$EVENTS_LOG\" && rm -f \"${EVENTS_LOG}.1\"", timeoutMs = 5_000L)
+        val res = RootShell.exec(": > \"$EVENTS_LOG\" && rm -f \"$EVENTS_LOG_BACKUP\"", timeoutMs = 5_000L)
         if (res.exitCode != 0) {
-            error(res.stderr.ifBlank { "清空事件日志失败 (${res.exitCode})" })
+            error(res.stderr.ifBlank { "Clear events failed (${res.exitCode})" })
         }
+    }
+
+    /**
+     * Collects complete diagnostic files from `/data/adb/credguard` plus device/kernel/SELinux
+     * info and resolved `UID -> App` mappings into a local ZIP archive.
+     */
+    suspend fun buildDiagnosticZip(
+        context: Context,
+        targetFile: File,
+        status: DaemonStatus,
+        config: CredGuardConfig,
+        autoAllowed: List<AutoAllowEntry>,
+    ): Long = withContext(Dispatchers.IO) {
+        val script = """
+            emit_b64() {
+              key="$1"
+              file="$2"
+              printf '===BEGIN:%s===\n' "${'$'}key"
+              if [ -f "${'$'}file" ]; then
+                base64 "${'$'}file" 2>/dev/null || true
+              fi
+              printf '\n===END:%s===\n' "${'$'}key"
+            }
+            printf '===BEGIN:UNAME===\n'
+            uname -a 2>/dev/null || true
+            printf '\n===END:UNAME===\n'
+            printf '===BEGIN:CHECK_ENV===\n'
+            "$BIN" --check-env 2>&1 || true
+            printf '\n===END:CHECK_ENV===\n'
+            printf '===BEGIN:AUTO_ALLOW===\n'
+            "$BIN" --config "$CONFIG_TOML" --list-auto-allow-json 2>/dev/null || true
+            printf '\n===END:AUTO_ALLOW===\n'
+            emit_b64 EVENTS "$EVENTS_LOG"
+            emit_b64 EVENTS1 "$EVENTS_LOG_BACKUP"
+            emit_b64 DAEMON_LOG "$DAEMON_LOG"
+            emit_b64 CONFIG "$CONFIG_TOML"
+            emit_b64 BASELINE "$BASELINE_JSON"
+        """.trimIndent()
+
+        val res = RootShell.exec(script, timeoutMs = 15_000L)
+        if (res.exitCode != 0) {
+            error(res.stderr.ifBlank { "Failed to collect diagnostic files (${res.exitCode})" })
+        }
+
+        val sections = parseDelimitedSections(res.stdout)
+        val uname = sections["UNAME"].orEmpty().trim()
+        val checkEnv = sections["CHECK_ENV"].orEmpty().trim()
+        val autoAllowJson = sections["AUTO_ALLOW"].orEmpty().trim()
+        val eventsBytes = decodeBase64Section(sections["EVENTS"])
+        val events1Bytes = decodeBase64Section(sections["EVENTS1"])
+        val daemonBytes = decodeBase64Section(sections["DAEMON_LOG"])
+        val configBytes = decodeBase64Section(sections["CONFIG"])
+        val baselineBytes = decodeBase64Section(sections["BASELINE"])
+
+        // Collect all UIDs referenced in events and allowlists for offline-readable summary.txt.
+        val uids = LinkedHashSet<Int>()
+        uids.addAll(config.allowedEscalationUids)
+        uids.addAll(autoAllowed.map { it.appId })
+        val liveAuto = AutoAllowEntry.fromJsonArray(autoAllowJson).ifEmpty { autoAllowed }
+        uids.addAll(liveAuto.map { it.appId })
+
+        val uidRegex = Regex(""""(?:old_uid|new_uid)":(\d+)""")
+        for (bytes in listOf(eventsBytes, events1Bytes)) {
+            if (bytes.isEmpty()) continue
+            val text = bytes.toString(Charsets.UTF_8)
+            for (m in uidRegex.findAll(text)) {
+                m.groupValues.getOrNull(1)?.toIntOrNull()?.let { uids.add(it) }
+            }
+        }
+        val resolved = AppInfoResolver.resolveAll(context, uids)
+
+        val nowStr = SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US).format(Date())
+        val summary = buildString {
+            appendLine("=== CredGuard Diagnostic Summary ===")
+            appendLine("Exported At     : $nowStr")
+            appendLine("App Package     : ${context.packageName}")
+            appendLine("Module Version  : ${status.moduleVersion ?: "not installed"}")
+            appendLine("Device          : ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
+            appendLine("Android         : ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+            appendLine("Kernel          : $uname")
+            appendLine()
+            appendLine("--- Daemon Status ---")
+            appendLine("Running         : ${status.running}")
+            appendLine("PID             : ${status.pid ?: "-"}")
+            appendLine("RSS (KB)        : ${status.rssKb ?: "-"}")
+            appendLine("OOM Score Adj   : ${status.oomScoreAdj ?: "-"}")
+            appendLine("Cgroup v2       : ${status.cgroupV2 ?: "-"}")
+            appendLine("SELinux Mode    : ${status.selinuxMode}")
+            appendLine("Attached Probes : ${status.attachedProbes}")
+            appendLine("Enhanced Mode   : ${config.enhancedMode}")
+            appendLine("Raw sys_exit    : ${config.watchRawSysExit}")
+            appendLine("SELinux Poll(s) : ${config.selinuxPollSecs}")
+            appendLine("Hardening Flag  : ${status.hardeningEnabled}")
+            appendLine("Battery Exempt  : ${status.batteryWhitelisted}")
+            appendLine("Total Events    : ${status.totalEvents} (critical: ${status.criticalEvents})")
+            appendLine("Baseline Count  : ${status.baselineCount}")
+            appendLine()
+            appendLine("--- Environment Check (--check-env) ---")
+            appendLine(checkEnv.ifBlank { "(unavailable)" })
+            appendLine()
+            appendLine("--- Auto-Allowlisted Trusted Apps (${liveAuto.size}) ---")
+            if (liveAuto.isEmpty()) {
+                appendLine("(none)")
+            } else {
+                for (entry in liveAuto) {
+                    val label = resolved[entry.appId]?.label ?: entry.packageName
+                    appendLine("app_id=${entry.appId} | source=${entry.source} | pkg=${entry.packageName} | label=$label")
+                }
+            }
+            appendLine()
+            appendLine("--- Manual Escalation UID Allowlist (${config.allowedEscalationUids.size}) ---")
+            if (config.allowedEscalationUids.isEmpty()) {
+                appendLine("(none)")
+            } else {
+                for (uid in config.allowedEscalationUids) {
+                    val info = resolved[uid]
+                    appendLine("uid=$uid | label=${info?.label ?: "-"} | pkg=${info?.packageName ?: "-"}")
+                }
+            }
+            appendLine()
+            appendLine("--- Resolved UID Reference Table (${resolved.size}) ---")
+            for ((uid, info) in resolved.toSortedMap()) {
+                appendLine("$uid => ${info.label}${info.packageName?.let { " ($it)" }.orEmpty()}")
+            }
+        }
+
+        targetFile.parentFile?.mkdirs()
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(targetFile))).use { zos ->
+            fun addEntry(name: String, data: ByteArray) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(data)
+                zos.closeEntry()
+            }
+            addEntry("summary.txt", summary.toByteArray(Charsets.UTF_8))
+            addEntry("events.jsonl", eventsBytes)
+            if (events1Bytes.isNotEmpty()) {
+                addEntry("events.jsonl.1", events1Bytes)
+            }
+            addEntry("daemon.log", daemonBytes)
+            if (configBytes.isNotEmpty()) {
+                addEntry("config.toml", configBytes)
+            }
+            if (baselineBytes.isNotEmpty()) {
+                addEntry("baseline.json", baselineBytes)
+            }
+            if (autoAllowJson.isNotEmpty()) {
+                addEntry("auto_allow.json", autoAllowJson.toByteArray(Charsets.UTF_8))
+            }
+        }
+        targetFile.length()
+    }
+
+    fun writeFilteredEventsJsonl(events: List<EventRecord>, out: OutputStream): Long {
+        val text = events.joinToString("\n") { ev ->
+            runCatching { JSONObject(ev.rawJson).toString() }.getOrDefault(ev.rawJson)
+        }
+        val bytes = if (text.isEmpty()) ByteArray(0) else "$text\n".toByteArray(Charsets.UTF_8)
+        out.write(bytes)
+        out.flush()
+        return bytes.size.toLong()
+    }
+
+    private fun parseDelimitedSections(stdout: String): Map<String, String> {
+        val result = HashMap<String, String>()
+        var currentKey: String? = null
+        val buf = StringBuilder()
+        for (line in stdout.lineSequence()) {
+            when {
+                line.startsWith("===BEGIN:") && line.endsWith("===") -> {
+                    currentKey = line.removePrefix("===BEGIN:").removeSuffix("===")
+                    buf.setLength(0)
+                }
+                line.startsWith("===END:") && line.endsWith("===") -> {
+                    val key = line.removePrefix("===END:").removeSuffix("===")
+                    if (key == currentKey) {
+                        result[key] = buf.toString()
+                    }
+                    currentKey = null
+                    buf.setLength(0)
+                }
+                currentKey != null -> {
+                    if (buf.isNotEmpty()) buf.append('\n')
+                    buf.append(line)
+                }
+            }
+        }
+        return result
+    }
+
+    private fun decodeBase64Section(section: String?): ByteArray {
+        val clean = section?.replace(Regex("\\s+"), "").orEmpty()
+        if (clean.isEmpty()) return ByteArray(0)
+        return runCatching { Base64.decode(clean, Base64.DEFAULT) }.getOrDefault(ByteArray(0))
     }
 }

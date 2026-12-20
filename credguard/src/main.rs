@@ -4,12 +4,14 @@ mod logger;
 mod notify;
 mod procfs;
 mod selinux;
+mod trust;
 
 use std::{
     collections::HashMap,
     fs,
     mem::size_of,
     path::{Path, PathBuf},
+    process::Command,
     ptr,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -33,9 +35,10 @@ use crate::{
     config::Config,
     integrity::{IntegrityMonitor, IntegrityViolation},
     logger::JsonlLogger,
-    notify::{send_test_notification_sync, Notifier},
+    notify::{send_test_notification_sync, Notifier, NotifyMeta},
     procfs::ProcSnapshot,
     selinux::{read_enforce_file, SelinuxMonitor, SelinuxTransition, SELINUX_ENFORCE_PATH},
+    trust::{AllowedSessionTracker, TrustedRegistry},
 };
 
 const DEFAULT_CONFIG_PATH: &str = "/data/adb/credguard/config.toml";
@@ -43,7 +46,10 @@ const DEFAULT_BPF_PATH: &str = "/data/adb/modules/credguard/bin/credguard.bpf.o"
 const DEFAULT_LOG_PATH: &str = "/data/adb/credguard/events.jsonl";
 const RATE_LIMIT_STALE_SECS: u64 = 300;
 const RATE_LIMIT_PRUNE_INTERVAL: usize = 256;
-const RELEASE_CHANNEL_BADGE: &str = "[D]";
+const RELEASE_CHANNEL_BADGE: &str = match option_env!("CREDGUARD_CHANNEL_BADGE") {
+    Some(badge) => badge,
+    None => "[D]",
+};
 const MODULE_LOAD_DEDUP_SECS: u64 = 1;
 
 struct CliArgs {
@@ -52,9 +58,54 @@ struct CliArgs {
     log: PathBuf,
     check_env: bool,
     dump_config_json: bool,
+    list_auto_allow_json: bool,
     write_config_json: Option<PathBuf>,
     test_notify: bool,
     reset_baseline: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocaleKind {
+    ZhCn,
+    ZhTw,
+    En,
+}
+
+impl LocaleKind {
+    fn resolve(cfg_lang: &str) -> Self {
+        match cfg_lang.trim() {
+            "zh-CN" | "zh_CN" | "zh-Hans" => Self::ZhCn,
+            "zh-TW" | "zh_TW" | "zh-HK" | "zh_HK" | "zh-Hant" => Self::ZhTw,
+            "en" | "en-US" | "en_US" => Self::En,
+            _ => Self::from_system_locale(),
+        }
+    }
+
+    fn from_system_locale() -> Self {
+        for prop in ["persist.sys.locale", "ro.product.locale"] {
+            if let Ok(out) = Command::new("/system/bin/getprop").arg(prop).output() {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout)
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !s.is_empty() {
+                        if s.starts_with("zh") {
+                            if s.contains("tw")
+                                || s.contains("hk")
+                                || s.contains("mo")
+                                || s.contains("hant")
+                            {
+                                return Self::ZhTw;
+                            }
+                            return Self::ZhCn;
+                        }
+                        return Self::En;
+                    }
+                }
+            }
+        }
+        Self::En
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -79,6 +130,8 @@ struct LogRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     comm: Option<String>,
     suppressed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_source: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     suppressed_repeats: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -170,6 +223,9 @@ impl RateLimiter {
 
 struct RuntimeContext<'a> {
     config: &'a Config,
+    locale: LocaleKind,
+    trusted: &'a mut TrustedRegistry,
+    sessions: &'a mut AllowedSessionTracker,
     rate_limiter: &'a mut RateLimiter,
     module_load_dedup: &'a mut HashMap<u32, Instant>,
     integrity: &'a mut IntegrityMonitor,
@@ -196,6 +252,12 @@ async fn main() -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&cfg)?);
         return Ok(());
     }
+    if args.list_auto_allow_json {
+        let cfg = Config::load_or_default(&args.config);
+        let mut reg = TrustedRegistry::from_config(&cfg);
+        println!("{}", serde_json::to_string_pretty(&reg.list_all_eager())?);
+        return Ok(());
+    }
     if let Some(json_path) = &args.write_config_json {
         let raw = fs::read_to_string(json_path)
             .with_context(|| format!("failed to read {}", json_path.display()))?;
@@ -208,7 +270,14 @@ async fn main() -> anyhow::Result<()> {
     }
     if args.test_notify {
         let cfg = Config::load_or_default(&args.config);
-        let out = send_test_notification_sync(&cfg.notify_app_package, cfg.notify_fallback_shell)?;
+        let locale = LocaleKind::resolve(&cfg.language);
+        let (title, body) = test_notification_text(locale);
+        let out = send_test_notification_sync(
+            &cfg.notify_app_package,
+            cfg.notify_fallback_shell,
+            title,
+            body,
+        )?;
         println!("{out}");
         return Ok(());
     }
@@ -218,11 +287,17 @@ async fn main() -> anyhow::Result<()> {
             fs::remove_file(&baseline_path)
                 .with_context(|| format!("failed to remove {}", baseline_path.display()))?;
         }
-        println!("Cleared integrity baseline cache {}", baseline_path.display());
+        println!(
+            "Cleared integrity baseline cache {}",
+            baseline_path.display()
+        );
         return Ok(());
     }
 
     let config = Config::load_or_default(&args.config);
+    let locale = LocaleKind::resolve(&config.language);
+    let mut trusted = TrustedRegistry::from_config(&config);
+    let mut sessions = AllowedSessionTracker::new();
     let mut logger = JsonlLogger::new(args.log.clone(), config.max_log_bytes)?;
     let mut notifier = Notifier::spawn(&config);
     let mut integrity = IntegrityMonitor::new_with_cache(&config.integrity_files, &baseline_path);
@@ -232,7 +307,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     for violation in integrity.poll_all() {
-        log_integrity_violation(&mut logger, &mut notifier, violation, None);
+        log_integrity_violation(&mut logger, &mut notifier, locale, violation, None);
     }
 
     bump_memlock_rlimit();
@@ -242,7 +317,7 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("failed to load eBPF object {}", args.bpf.display()))?;
 
     configure_bpf_flags(&mut bpf, &config)?;
-    attach_probes(&mut bpf, &config)?;
+    let selinux_kprobe_attached = attach_probes(&mut bpf, &config)?;
 
     let ring_map = bpf
         .take_map("EVENTS")
@@ -254,7 +329,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut selinux_mon = SelinuxMonitor::new(SELINUX_ENFORCE_PATH);
     if let Some(transition) = selinux_mon.init() {
-        log_selinux_transition(&mut logger, &mut notifier, transition);
+        log_selinux_transition(&mut logger, &mut notifier, locale, transition);
     }
 
     let mut rate_limiter = RateLimiter::new(config.rate_limit_secs, config.rate_limit_by_uid_comm);
@@ -262,8 +337,10 @@ async fn main() -> anyhow::Result<()> {
     let mut pending_selinux_check: Option<tokio::time::Instant> = None;
     let mut sigterm = signal(SignalKind::terminate()).context("failed to bind SIGTERM handler")?;
 
-    let selinux_enabled = config.selinux_poll_secs > 0;
-    let mut selinux_tick = tokio::time::interval(Duration::from_secs(config.selinux_poll_secs.max(1)));
+    let effective_selinux_poll = config.effective_selinux_poll_secs(selinux_kprobe_attached);
+    let selinux_enabled = effective_selinux_poll > 0;
+    let mut selinux_tick =
+        tokio::time::interval(Duration::from_secs(effective_selinux_poll.max(1)));
     selinux_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let integrity_enabled = config.integrity_poll_secs > 0 && integrity.len() > 0;
@@ -272,7 +349,7 @@ async fn main() -> anyhow::Result<()> {
     integrity_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     info!(
-        "CredGuard v{} {} daemon started (uid={}..{}, target<= {}, shell={}, system={}, isolated={}), logging to {}",
+        "CredGuard v{} {} daemon started (uid={}..{}, target<= {}, shell={}, system={}, isolated={}, enhanced={}, raw_sys_exit={}, selinux_poll={}s, auto_mgr={}, auto_root_apps={}), logging to {}",
         env!("CARGO_PKG_VERSION"),
         RELEASE_CHANNEL_BADGE,
         config.uid_min,
@@ -281,6 +358,11 @@ async fn main() -> anyhow::Result<()> {
         config.watch_shell_uid,
         config.watch_system_uid,
         config.watch_isolated_uid,
+        config.enhanced_mode,
+        config.effective_watch_raw_sys_exit(),
+        effective_selinux_poll,
+        config.auto_allow_self_and_managers,
+        config.auto_allow_root_granted_apps,
         args.log.display()
     );
 
@@ -290,6 +372,9 @@ async fn main() -> anyhow::Result<()> {
                 let mut guard = readable.context("RingBuf AsyncFd poll failed")?;
                 let mut ctx = RuntimeContext {
                     config: &config,
+                    locale,
+                    trusted: &mut trusted,
+                    sessions: &mut sessions,
                     rate_limiter: &mut rate_limiter,
                     module_load_dedup: &mut module_load_dedup,
                     integrity: &mut integrity,
@@ -301,18 +386,18 @@ async fn main() -> anyhow::Result<()> {
             }
             _ = wait_optional_tick(&mut selinux_tick, selinux_enabled) => {
                 if let Some(transition) = selinux_mon.poll() {
-                    log_selinux_transition(&mut logger, &mut notifier, transition);
+                    log_selinux_transition(&mut logger, &mut notifier, locale, transition);
                 }
             }
             _ = wait_until(pending_selinux_check) => {
                 pending_selinux_check = None;
                 if let Some(transition) = selinux_mon.poll() {
-                    log_selinux_transition(&mut logger, &mut notifier, transition);
+                    log_selinux_transition(&mut logger, &mut notifier, locale, transition);
                 }
             }
             _ = wait_optional_tick(&mut integrity_tick, integrity_enabled) => {
                 for violation in integrity.poll_all() {
-                    log_integrity_violation(&mut logger, &mut notifier, violation, None);
+                    log_integrity_violation(&mut logger, &mut notifier, locale, violation, None);
                 }
             }
             _ = tokio::signal::ctrl_c() => {
@@ -455,7 +540,13 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
             | EventKind::KtlsAttach
     );
     let include_fds = kind == EventKind::ModuleLoad;
-    let snapshot = ProcSnapshot::capture_with(event.pid, include_parent, include_fds);
+    let include_selinux = kind.is_critical() || ctx.config.enhanced_mode;
+    let snapshot =
+        ProcSnapshot::capture_with(event.pid, include_parent, include_fds, include_selinux);
+
+    if ctx.sessions.is_daemon_or_child(event.pid, snapshot.ppid) {
+        return;
+    }
 
     if ctx.config.is_art_startup_noise(kind, &snapshot) {
         return;
@@ -463,15 +554,37 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
 
     let mut reason = None;
     let mut selinux_enforce = None;
+    let mut allow_source: Option<&'static str> = None;
 
     match kind {
         EventKind::PrivilegedExec => {
             if let Some(exe) = snapshot.exe.as_deref() {
                 if let Some(violation) = ctx.integrity.check_path(Path::new(exe)) {
-                    log_integrity_violation(ctx.logger, ctx.notifier, violation, Some(event.pid));
+                    log_integrity_violation(
+                        ctx.logger,
+                        ctx.notifier,
+                        ctx.locale,
+                        violation,
+                        Some(event.pid),
+                    );
                 }
             }
             reason = ctx.config.suspicious_exec_reason(&snapshot);
+            if let Some(session_src) = ctx.sessions.check_and_propagate_exec(
+                event.pid,
+                snapshot.ppid,
+                snapshot.exe.as_deref(),
+                snapshot.parent_exe.as_deref(),
+                &ctx.config.allowed_escalation_exes,
+                now,
+            ) {
+                if reason == Some("unexpected_su_domain") {
+                    if !ctx.config.log_all_privileged_exec {
+                        return;
+                    }
+                    allow_source = Some(session_src);
+                }
+            }
             if reason.is_none() && !ctx.config.log_all_privileged_exec {
                 return;
             }
@@ -486,9 +599,24 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
         _ => {}
     }
 
-    let suppressed = ctx
-        .config
-        .is_allowed(kind, event.old_uid, &comm, snapshot.exe.as_deref());
+    if allow_source.is_none() {
+        if ctx
+            .config
+            .is_allowed(kind, event.old_uid, &comm, snapshot.exe.as_deref())
+        {
+            allow_source = Some("manual_whitelist");
+        } else if matches!(kind, EventKind::UidEscalation | EventKind::CommitCreds) {
+            allow_source = ctx.trusted.check_uid(event.old_uid);
+        }
+    }
+
+    let suppressed = allow_source.is_some();
+    if suppressed && matches!(kind, EventKind::UidEscalation | EventKind::CommitCreds) {
+        if let Some(src) = allow_source {
+            ctx.sessions.mark_allowed(event.pid, src, now);
+        }
+    }
+
     let is_alert = match kind {
         EventKind::PrivilegedExec => reason.is_some() && !suppressed,
         _ => kind.is_critical() && !suppressed,
@@ -512,8 +640,10 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
     }
 
     if !suppressed {
-        let (title, body) = format_event_notification(kind, reason, &event, &comm, &snapshot);
-        ctx.notifier.notify(kind.as_str(), severity, title, body);
+        let (title, body, meta) =
+            format_event_notification(ctx.locale, kind, reason, &event, &comm, &snapshot);
+        ctx.notifier
+            .notify(kind.as_str(), severity, title, body, meta);
     }
 
     let record = LogRecord {
@@ -529,6 +659,7 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
         gid: Some(event.gid),
         comm: Some(comm),
         suppressed,
+        allow_source,
         suppressed_repeats: (skipped > 0).then_some(skipped),
         selinux_enforce,
         integrity: None,
@@ -540,52 +671,159 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
     }
 }
 
+fn test_notification_text(locale: LocaleKind) -> (&'static str, &'static str) {
+    match locale {
+        LocaleKind::ZhCn => (
+            "CredGuard 测试通知",
+            "CredGuard 高危事件实时通知功能工作正常。",
+        ),
+        LocaleKind::ZhTw => (
+            "CredGuard 測試通知",
+            "CredGuard 高危事件即時通知功能運作正常。",
+        ),
+        LocaleKind::En => (
+            "CredGuard Test Alert",
+            "Real-time critical alert notifications are working properly.",
+        ),
+    }
+}
+
 fn format_event_notification(
+    locale: LocaleKind,
     kind: EventKind,
     reason: Option<&'static str>,
     event: &Event,
     comm: &str,
     snapshot: &ProcSnapshot,
-) -> (String, String) {
+) -> (String, String, NotifyMeta) {
     let exe = snapshot.exe.as_deref().unwrap_or(comm);
-    let title = match kind {
-        EventKind::UidEscalation | EventKind::CommitCreds => {
-            format!("CredGuard 高危告警: 检测到提权 ({} -> {})", event.old_uid, event.new_uid)
+    let title = match (locale, kind) {
+        (LocaleKind::ZhCn, EventKind::UidEscalation | EventKind::CommitCreds) => {
+            format!(
+                "CredGuard 高危告警: 检测到提权 ({} -> {})",
+                event.old_uid, event.new_uid
+            )
         }
-        EventKind::ModuleLoad => "CredGuard 高危告警: 内核模块加载".to_string(),
-        EventKind::SelinuxWriteEnforce => "CredGuard 高危告警: SELinux 状态被修改".to_string(),
-        EventKind::PrivilegedExec => {
-            format!("CredGuard 高危告警: 异常特权执行 ({})", reason.unwrap_or("suspicious"))
+        (LocaleKind::ZhTw, EventKind::UidEscalation | EventKind::CommitCreds) => {
+            format!(
+                "CredGuard 高危告警: 偵測到權限提升 ({} -> {})",
+                event.old_uid, event.new_uid
+            )
         }
-        EventKind::KtlsAttach => "CredGuard 高危告警: 检测到 kTLS 挂载".to_string(),
-        _ => format!("CredGuard 事件: {}", kind.as_str()),
+        (LocaleKind::En, EventKind::UidEscalation | EventKind::CommitCreds) => {
+            format!(
+                "CredGuard Critical: Privilege escalation ({} -> {})",
+                event.old_uid, event.new_uid
+            )
+        }
+        (LocaleKind::ZhCn, EventKind::ModuleLoad) => "CredGuard 高危告警: 内核模块加载".to_string(),
+        (LocaleKind::ZhTw, EventKind::ModuleLoad) => "CredGuard 高危告警: 核心模組載入".to_string(),
+        (LocaleKind::En, EventKind::ModuleLoad) => {
+            "CredGuard Critical: Kernel module load".to_string()
+        }
+        (LocaleKind::ZhCn, EventKind::SelinuxWriteEnforce) => {
+            "CredGuard 高危告警: SELinux 状态被修改".to_string()
+        }
+        (LocaleKind::ZhTw, EventKind::SelinuxWriteEnforce) => {
+            "CredGuard 高危告警: SELinux 狀態被修改".to_string()
+        }
+        (LocaleKind::En, EventKind::SelinuxWriteEnforce) => {
+            "CredGuard Critical: SELinux enforce modified".to_string()
+        }
+        (LocaleKind::ZhCn, EventKind::PrivilegedExec) => {
+            format!(
+                "CredGuard 高危告警: 异常特权执行 ({})",
+                reason.unwrap_or("suspicious")
+            )
+        }
+        (LocaleKind::ZhTw, EventKind::PrivilegedExec) => {
+            format!(
+                "CredGuard 高危告警: 異常特權執行 ({})",
+                reason.unwrap_or("suspicious")
+            )
+        }
+        (LocaleKind::En, EventKind::PrivilegedExec) => {
+            format!(
+                "CredGuard Critical: Suspicious privileged exec ({})",
+                reason.unwrap_or("suspicious")
+            )
+        }
+        (LocaleKind::ZhCn, EventKind::KtlsAttach) => {
+            "CredGuard 高危告警: 检测到 kTLS 挂载".to_string()
+        }
+        (LocaleKind::ZhTw, EventKind::KtlsAttach) => {
+            "CredGuard 高危告警: 偵測到 kTLS 掛載".to_string()
+        }
+        (LocaleKind::En, EventKind::KtlsAttach) => {
+            "CredGuard Critical: kTLS socket attach detected".to_string()
+        }
+        (LocaleKind::ZhCn, _) => format!("CredGuard 事件: {}", kind.as_str()),
+        (LocaleKind::ZhTw, _) => format!("CredGuard 事件: {}", kind.as_str()),
+        (LocaleKind::En, _) => format!("CredGuard Event: {}", kind.as_str()),
     };
-    let fd_hint = snapshot
+    let first_fd = snapshot
         .notable_fds
         .as_ref()
         .and_then(|fds| fds.first())
+        .cloned();
+    let fd_hint = first_fd
+        .as_ref()
         .map(|f| format!(" | fd={f}"))
         .unwrap_or_default();
     let body = format!(
         "PID {} ({comm}) UID {}->{} | exe={exe}{fd_hint}",
         event.pid, event.old_uid, event.new_uid
     );
-    (title, body)
+    let meta = NotifyMeta {
+        reason: reason.map(String::from),
+        pid: Some(event.pid),
+        old_uid: Some(event.old_uid),
+        new_uid: Some(event.new_uid),
+        comm: Some(comm.to_string()),
+        exe: snapshot.exe.clone(),
+        extra_path: first_fd,
+    };
+    (title, body, meta)
 }
 
 fn log_selinux_transition(
     logger: &mut JsonlLogger,
     notifier: &mut Notifier,
+    locale: LocaleKind,
     transition: SelinuxTransition,
 ) {
     warn!("SELinux state event: {}", transition.as_event_str());
     let severity = transition.severity();
     if severity == "critical" {
+        let (title, body) = match locale {
+            LocaleKind::ZhCn => (
+                "CredGuard 高危告警: SELinux 已降级为 Permissive".to_string(),
+                format!(
+                    "检测到事件 {}，内核强访问控制已失效。",
+                    transition.as_event_str()
+                ),
+            ),
+            LocaleKind::ZhTw => (
+                "CredGuard 高危告警: SELinux 已降級為 Permissive".to_string(),
+                format!(
+                    "偵測到事件 {}，核心強制存取控制已失效。",
+                    transition.as_event_str()
+                ),
+            ),
+            LocaleKind::En => (
+                "CredGuard Critical: SELinux dropped to Permissive".to_string(),
+                format!(
+                    "Detected event {}; mandatory access control is no longer enforcing.",
+                    transition.as_event_str()
+                ),
+            ),
+        };
         notifier.notify(
             transition.as_event_str(),
             severity,
-            "CredGuard 高危告警: SELinux 已降级为 Permissive".to_string(),
-            format!("检测到事件 {}，内核强访问控制已失效。", transition.as_event_str()),
+            title,
+            body,
+            NotifyMeta::default(),
         );
     }
     let record = LogRecord {
@@ -601,6 +839,7 @@ fn log_selinux_transition(
         gid: None,
         comm: None,
         suppressed: false,
+        allow_source: None,
         suppressed_repeats: None,
         selinux_enforce: None,
         integrity: None,
@@ -614,6 +853,7 @@ fn log_selinux_transition(
 fn log_integrity_violation(
     logger: &mut JsonlLogger,
     notifier: &mut Notifier,
+    locale: LocaleKind,
     violation: IntegrityViolation,
     pid: Option<u32>,
 ) {
@@ -621,15 +861,36 @@ fn log_integrity_violation(
         "ALERT [file_integrity_mismatch] path={} expected={} actual={} pid={:?}",
         violation.path, violation.expected_sha256, violation.actual_sha256, pid
     );
+    let exp_short = &violation.expected_sha256[..12.min(violation.expected_sha256.len())];
+    let act_short = &violation.actual_sha256[..12.min(violation.actual_sha256.len())];
+    let (title, body) = match locale {
+        LocaleKind::ZhCn => (
+            format!("CredGuard 高危告警: 系统文件被篡改 ({})", violation.path),
+            format!("SHA-256 偏离基线: {exp_short} -> {act_short}"),
+        ),
+        LocaleKind::ZhTw => (
+            format!("CredGuard 高危告警: 系統檔案遭竄改 ({})", violation.path),
+            format!("SHA-256 偏離基線: {exp_short} -> {act_short}"),
+        ),
+        LocaleKind::En => (
+            format!(
+                "CredGuard Critical: System file tampered ({})",
+                violation.path
+            ),
+            format!("SHA-256 baseline mismatch: {exp_short} -> {act_short}"),
+        ),
+    };
     notifier.notify(
         "file_integrity_mismatch",
         "critical",
-        format!("CredGuard 高危告警: 系统文件被篡改 ({})", violation.path),
-        format!(
-            "SHA-256 偏离基线: {} -> {}",
-            &violation.expected_sha256[..12.min(violation.expected_sha256.len())],
-            &violation.actual_sha256[..12.min(violation.actual_sha256.len())]
-        ),
+        title,
+        body,
+        NotifyMeta {
+            reason: Some("sha256_baseline_changed".to_string()),
+            pid,
+            extra_path: Some(violation.path.clone()),
+            ..Default::default()
+        },
     );
     let record = LogRecord {
         unix_ts_ms: unix_ts_ms(),
@@ -644,6 +905,7 @@ fn log_integrity_violation(
         gid: None,
         comm: None,
         suppressed: false,
+        allow_source: None,
         suppressed_repeats: None,
         selinux_enforce: None,
         integrity: Some(violation),
@@ -654,14 +916,14 @@ fn log_integrity_violation(
     }
 }
 
-fn attach_probes(bpf: &mut Ebpf, config: &Config) -> anyhow::Result<()> {
+fn attach_probes(bpf: &mut Ebpf, config: &Config) -> anyhow::Result<bool> {
     attach_tracepoint(bpf, "sched_process_fork", "sched", "sched_process_fork")?;
     attach_tracepoint(bpf, "sched_process_exec", "sched", "sched_process_exec")?;
     attach_tracepoint(bpf, "sched_process_exit", "sched", "sched_process_exit")?;
 
     try_attach_kprobe(bpf, "kret_commit_creds", "commit_creds", "kretprobe");
 
-    if config.watch_raw_sys_exit {
+    if config.effective_watch_raw_sys_exit() {
         if let Err(err) = attach_tracepoint(bpf, "sys_exit_all", "raw_syscalls", "sys_exit") {
             warn!("Failed to attach raw_syscalls/sys_exit (continuing): {err:#}");
         }
@@ -675,14 +937,19 @@ fn attach_probes(bpf: &mut Ebpf, config: &Config) -> anyhow::Result<()> {
         }
     }
 
+    let mut selinux_kprobe_attached = false;
     if config.watch_selinux_write {
-        try_attach_kprobe(bpf, "kp_sel_write_enforce", "sel_write_enforce", "kprobe");
-        try_attach_kprobe(
+        if try_attach_kprobe(bpf, "kp_sel_write_enforce", "sel_write_enforce", "kprobe") {
+            selinux_kprobe_attached = true;
+        }
+        if try_attach_kprobe(
             bpf,
             "kp_selinux_setenforce",
             "selinux_status_update_setenforce",
             "kprobe",
-        );
+        ) {
+            selinux_kprobe_attached = true;
+        }
     }
 
     if config.watch_ktls {
@@ -698,12 +965,16 @@ fn attach_probes(bpf: &mut Ebpf, config: &Config) -> anyhow::Result<()> {
         try_attach_kprobe(bpf, prog_name, sym_name, "kprobe");
     }
 
-    Ok(())
+    Ok(selinux_kprobe_attached)
 }
 
-fn try_attach_kprobe(bpf: &mut Ebpf, prog_name: &str, fn_name: &str, kind_label: &str) {
-    if let Err(err) = attach_kprobe(bpf, prog_name, fn_name, kind_label) {
-        warn!("Failed to attach {kind_label}/{fn_name} (continuing): {err:#}");
+fn try_attach_kprobe(bpf: &mut Ebpf, prog_name: &str, fn_name: &str, kind_label: &str) -> bool {
+    match attach_kprobe(bpf, prog_name, fn_name, kind_label) {
+        Ok(()) => true,
+        Err(err) => {
+            warn!("Failed to attach {kind_label}/{fn_name} (continuing): {err:#}");
+            false
+        }
     }
 }
 
@@ -792,6 +1063,7 @@ fn parse_args() -> anyhow::Result<Option<CliArgs>> {
     let mut log = PathBuf::from(DEFAULT_LOG_PATH);
     let mut check_env = false;
     let mut dump_config_json = false;
+    let mut list_auto_allow_json = false;
     let mut write_config_json = None;
     let mut test_notify = false;
     let mut reset_baseline = false;
@@ -813,12 +1085,20 @@ fn parse_args() -> anyhow::Result<Option<CliArgs>> {
             }
             "--check-env" => check_env = true,
             "--dump-config-json" => dump_config_json = true,
+            "--list-auto-allow-json" => list_auto_allow_json = true,
             "--write-config-json" => {
                 let val = args.next().context("--write-config-json requires a path")?;
                 write_config_json = Some(PathBuf::from(val));
             }
             "--test-notify" => test_notify = true,
             "--reset-baseline" => reset_baseline = true,
+            "--version" | "-V" => {
+                println!(
+                    "credguard v{} {RELEASE_CHANNEL_BADGE}",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return Ok(None);
+            }
             "--help" | "-h" => {
                 print_help();
                 return Ok(None);
@@ -833,6 +1113,7 @@ fn parse_args() -> anyhow::Result<Option<CliArgs>> {
         log,
         check_env,
         dump_config_json,
+        list_auto_allow_json,
         write_config_json,
         test_notify,
         reset_baseline,
@@ -845,7 +1126,7 @@ fn print_help() {
          \n\
          USAGE:\n\
            credguard [--config <path>] [--bpf <path>] [--log <path>]\n\
-                     [--check-env | --dump-config-json | --write-config-json <json> | --test-notify | --reset-baseline]\n\
+                     [--check-env | --dump-config-json | --list-auto-allow-json | --write-config-json <json> | --test-notify | --reset-baseline]\n\
          \n\
          DEFAULTS:\n\
            --config {DEFAULT_CONFIG_PATH}\n\
@@ -887,7 +1168,13 @@ mod tests {
 
         for i in 0..5 {
             assert!(matches!(
-                limiter.check(EventKind::ModuleLoad, 1234, 10_000, comm, t0 + Duration::from_secs(i)),
+                limiter.check(
+                    EventKind::ModuleLoad,
+                    1234,
+                    10_000,
+                    comm,
+                    t0 + Duration::from_secs(i)
+                ),
                 RateLimitOutcome::Emit {
                     skipped_since_last: 0
                 }
@@ -922,5 +1209,16 @@ mod tests {
 
         let full = *b"0123456789abcdef";
         assert_eq!(comm_to_string(&full), "0123456789abcdef");
+    }
+
+    #[test]
+    fn release_channel_badge_is_valid_neuro_channel() {
+        assert!(
+            matches!(
+                RELEASE_CHANNEL_BADGE,
+                "[A]" | "[C]" | "[M]" | "[D]" | "[E]" | "[S]"
+            ),
+            "unexpected Neuro-Channel badge: {RELEASE_CHANNEL_BADGE}"
+        );
     }
 }

@@ -7,7 +7,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODULE_DIR="$ROOT_DIR/module"
 BIN_OUT_DIR="$MODULE_DIR/bin"
 DIST_DIR="$ROOT_DIR/dist"
-VERSION="v0.4.0-beta.1"
+VERSION="${CREDGUARD_VERSION:-${VERSION:-v0.4.0-beta.1}}"
 ZIP_PATH="$DIST_DIR/credguard-$VERSION.zip"
 
 BUILD_EBPF=1
@@ -107,6 +107,7 @@ build_rust_package() {
     echo "==> Building $pkg ($rust_target) using $android_linker..."
     CARGO_TARGET_DIR="$user_target_dir" \
     CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$android_linker" \
+    RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384" \
       cargo build --manifest-path "$ROOT_DIR/Cargo.toml" \
       -p "$pkg" \
       --target "$rust_target" \
@@ -199,23 +200,47 @@ if [[ "$MAKE_ZIP" -eq 1 ]]; then
   mkdir -p "$DIST_DIR"
   rm -f "$ZIP_PATH"
 
+  STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/credguard-pkg.XXXXXX")"
+  trap 'rm -rf "$STAGE_DIR"' EXIT
+  cp -a "$MODULE_DIR/." "$STAGE_DIR/"
+  find "$STAGE_DIR" -type d -exec chmod 0755 {} +
+  find "$STAGE_DIR" -type f -exec chmod 0644 {} +
+  chmod 0755 "$STAGE_DIR/bin/credguard"
+  for script_file in \
+    "$STAGE_DIR/customize.sh" \
+    "$STAGE_DIR/service.sh" \
+    "$STAGE_DIR/uninstall.sh" \
+    "$STAGE_DIR/META-INF/com/google/android/update-binary"; do
+    if [[ -f "$script_file" ]]; then
+      chmod 0755 "$script_file"
+    fi
+  done
+
   if command -v zip >/dev/null 2>&1; then
-    (cd "$MODULE_DIR" && zip -qr "$ZIP_PATH" .)
+    (cd "$STAGE_DIR" && zip -qr -9 "$ZIP_PATH" .)
   elif command -v python3 >/dev/null 2>&1; then
-    python3 - "$MODULE_DIR" "$ZIP_PATH" <<'PY'
-import os, sys, zipfile
+    python3 - "$STAGE_DIR" "$ZIP_PATH" <<'PY'
+import os, stat, sys, zipfile
 src, dst = sys.argv[1], sys.argv[2]
-with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-    for root, _, files in os.walk(src):
+with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for root, dirs, files in os.walk(src):
+        dirs.sort()
         for f in sorted(files):
             full = os.path.join(root, f)
             rel = os.path.relpath(full, src).replace(os.sep, "/")
-            zf.write(full, rel)
+            st = os.stat(full)
+            info = zipfile.ZipInfo(rel)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = (stat.S_IMODE(st.st_mode) & 0o777) << 16
+            with open(full, "rb") as fh:
+                zf.writestr(info, fh.read())
 PY
   else
     echo "ERROR: neither 'zip' nor 'python3' found to package module zip." >&2
     exit 1
   fi
 
+  rm -rf "$STAGE_DIR"
+  trap - EXIT
   echo "==> Packaged $ZIP_PATH"
 fi

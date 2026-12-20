@@ -1,0 +1,324 @@
+name: Sync Module update.json
+
+on:
+  release:
+    types: [published, edited]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-update-json
+  cancel-in-progress: false
+
+jobs:
+  sync-update-json:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_call' ||
+      (!github.event.release.draft && !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 0
+          # Optional: configure secret RELEASE_SYNC_TOKEN (PAT or GitHub App token added
+          # to main branch Ruleset bypass list) when strict PR-only rulesets are enabled.
+          token: ${{ secrets.RELEASE_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Sync update.json and CHANGELOG.md from latest stable GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import io
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import urllib.request
+          import zipfile
+
+          repo = os.environ["REPO"]
+          proc = subprocess.run(
+              ["gh", "api", f"repos/{repo}/releases/latest"],
+              capture_output=True,
+              text=True,
+          )
+          if proc.returncode != 0:
+              stderr = (proc.stderr or "").strip()
+              if "HTTP 404" in stderr or "Not Found" in stderr:
+                  print(f"No published stable release found yet ({stderr}); skipping.")
+                  sys.exit(0)
+              err_detail = stderr or (proc.stdout or "").strip()
+              print(
+                  f"::error::Failed to query latest release for {repo} (exit {proc.returncode}): {err_detail}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          release = json.loads(proc.stdout)
+          tag_name = (release.get("tag_name") or "").strip()
+          assets = release.get("assets") or []
+          zip_assets = [
+              a for a in assets
+              if (a.get("name") or "").endswith(".zip") and a.get("browser_download_url")
+          ]
+          if not zip_assets:
+              print(f"Release {tag_name} has no .zip assets yet; skipping.")
+              sys.exit(0)
+
+          def asset_priority(asset: dict) -> int:
+              name = asset.get("name") or ""
+              if name == f"credguard-{tag_name}.zip":
+                  return 0
+              if name.startswith("credguard-"):
+                  return 1
+              return 2
+
+          chosen_asset = sorted(zip_assets, key=asset_priority)[0]
+          zip_url = chosen_asset["browser_download_url"]
+          print(f"Selected module ZIP asset: {chosen_asset['name']} -> {zip_url}")
+
+          prop_values: dict[str, str] = {}
+          req = urllib.request.Request(zip_url, headers={"User-Agent": "credguard-update-sync"})
+          with urllib.request.urlopen(req, timeout=60) as resp:
+              zip_bytes = resp.read()
+
+          with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+              prop_entry = next(
+                  (name for name in zf.namelist() if name.lstrip("./") == "module.prop"),
+                  None,
+              )
+              if not prop_entry:
+                  raise SystemExit(
+                      f"Release asset {chosen_asset['name']} is missing module.prop at archive root"
+                  )
+              zip_prop = zf.read(prop_entry).decode("utf-8", errors="replace")
+              for line in zip_prop.splitlines():
+                  if "=" in line and not line.lstrip().startswith("#"):
+                      k, v = line.split("=", 1)
+                      prop_values[k.strip()] = v.strip()
+
+          prop_ver_token = (prop_values.get("version") or tag_name).split()[0]
+          version = tag_name if tag_name.startswith("v") else prop_ver_token
+          version_code_str = prop_values.get("versionCode", "")
+          if not version_code_str.isdigit():
+              raise SystemExit(f"Invalid or missing integer versionCode: {version_code_str!r}")
+          version_code = int(version_code_str)
+
+          changelog_url = f"https://raw.githubusercontent.com/{repo}/main/CHANGELOG.md"
+          update_payload = {
+              "version": version,
+              "versionCode": version_code,
+              "zipUrl": zip_url,
+              "changelog": changelog_url,
+          }
+          pathlib.Path("update.json").write_text(
+              json.dumps(update_payload, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+              newline="\n",
+          )
+          print(f"Wrote update.json: version={version}, versionCode={version_code}")
+
+          changelog_path = pathlib.Path("CHANGELOG.md")
+          changelog_text = (
+              changelog_path.read_text(encoding="utf-8")
+              if changelog_path.is_file()
+              else "# Changelog / 更新日志\n\n"
+          )
+          heading_pattern = re.compile(
+              rf"^##\s+\[?{re.escape(version)}\]?(?:\s|$)", re.MULTILINE
+          )
+          body = (release.get("body") or "").replace("\r\n", "\n").strip()
+          changelog_entry = ""
+          if body and not heading_pattern.search(changelog_text):
+              lines = body.splitlines()
+              if lines and lines[0].startswith("# "):
+                  lines = lines[1:]
+              cleaned = "\n".join(lines).strip()
+              cleaned = re.split(
+                  r"\n---\s*\n+##\s*(?:📦\s*)?(?:安装与校验|刷入说明|Installation)",
+                  cleaned,
+                  maxsplit=1,
+              )[0].strip()
+              if cleaned:
+                  release_name = (release.get("name") or "").strip()
+                  channel_match = re.search(r"(\[[ACMDES]\][^\n]*)$", release_name)
+                  if channel_match:
+                      channel_suffix = channel_match.group(1).strip()
+                  elif re.search(r"-(?:rc|beta)(?:\.\d+)?$", version, re.IGNORECASE):
+                      channel_suffix = "[D] 多巴胺版 · Dopamine (Preview)"
+                  elif re.search(r"-alpha\.0\.\d{8}$", version, re.IGNORECASE):
+                      channel_suffix = "[C] 皮质醇版 · Cortisol (Canary)"
+                  elif re.search(r"-alpha\.\d{8}$", version, re.IGNORECASE):
+                      channel_suffix = "[M] 褪黑素版 · Melatonin (Nightly)"
+                  elif re.search(r"-alpha(?:\.\d+)?$", version, re.IGNORECASE):
+                      channel_suffix = "[A] 肾上腺素版 · Adrenaline (Hotfix)"
+                  else:
+                      channel_suffix = "[E] 内啡肽版 · Endorphin (Stable)"
+                  changelog_entry = f"## {version} {channel_suffix}\n\n{cleaned}\n\n---\n\n"
+                  header_match = re.match(r"^#\s+[^\n]+\n+", changelog_text)
+                  if header_match:
+                      idx = header_match.end()
+                      changelog_text = changelog_text[:idx] + changelog_entry + changelog_text[idx:]
+                  else:
+                      changelog_text = f"# Changelog / 更新日志\n\n{changelog_entry}{changelog_text}"
+                  changelog_path.write_text(changelog_text, encoding="utf-8", newline="\n")
+                  print(f"Prepended {version} release notes to CHANGELOG.md")
+
+          pathlib.Path("/tmp/credguard_changelog_entry.md").write_text(
+              changelog_entry, encoding="utf-8", newline="\n"
+          )
+          PY
+
+      - name: Commit and push updated manifest (GitHub-signed via GraphQL API)
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ -z "$(git status --porcelain -- update.json CHANGELOG.md)" ]; then
+            echo "update.json and CHANGELOG.md are already up to date."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          repo = os.environ["REPO"]
+          update_bytes = pathlib.Path("update.json").read_bytes()
+          version = json.loads(update_bytes.decode("utf-8"))["version"]
+          entry_file = pathlib.Path("/tmp/credguard_changelog_entry.md")
+          changelog_entry = entry_file.read_text(encoding="utf-8") if entry_file.is_file() else ""
+          heading_pattern = re.compile(
+              rf"^##\s+\[?{re.escape(version)}\]?(?:\s|$)", re.MULTILINE
+          )
+
+          def build_changed_files(base_ref: str) -> list[dict[str, str]]:
+              files: list[dict[str, str]] = []
+              base_update = subprocess.run(
+                  ["git", "show", f"{base_ref}:update.json"],
+                  capture_output=True,
+              )
+              if base_update.returncode != 0 or base_update.stdout != update_bytes:
+                  files.append({
+                      "path": "update.json",
+                      "contents": base64.b64encode(update_bytes).decode("ascii"),
+                  })
+
+              base_cl_proc = subprocess.run(
+                  ["git", "show", f"{base_ref}:CHANGELOG.md"],
+                  capture_output=True,
+              )
+              base_cl_exists = base_cl_proc.returncode == 0
+              base_cl_text = (
+                  base_cl_proc.stdout.decode("utf-8")
+                  if base_cl_exists
+                  else "# Changelog / 更新日志\n\n"
+              )
+              new_cl_text = base_cl_text
+              if changelog_entry and not heading_pattern.search(base_cl_text):
+                  header_match = re.match(r"^#\s+[^\n]+\n+", base_cl_text)
+                  if header_match:
+                      idx = header_match.end()
+                      new_cl_text = base_cl_text[:idx] + changelog_entry + base_cl_text[idx:]
+                  else:
+                      new_cl_text = f"# Changelog / 更新日志\n\n{changelog_entry}{base_cl_text}"
+              new_cl_bytes = new_cl_text.encode("utf-8")
+              if (not base_cl_exists and changelog_entry) or (
+                  base_cl_exists and new_cl_bytes != base_cl_proc.stdout
+              ):
+                  files.append({
+                      "path": "CHANGELOG.md",
+                      "contents": base64.b64encode(new_cl_bytes).decode("ascii"),
+                  })
+              return files
+
+          query = """
+          mutation($input: CreateCommitOnBranchInput!) {
+            createCommitOnBranch(input: $input) {
+              commit { oid url }
+            }
+          }
+          """
+
+          base_ref = "HEAD"
+          for attempt in (1, 2):
+              if attempt == 2:
+                  subprocess.run(
+                      ["git", "fetch", "--depth=1", "origin", "main"],
+                      check=True,
+                  )
+                  base_ref = "FETCH_HEAD"
+
+              head_oid = subprocess.check_output(
+                  ["git", "rev-parse", base_ref],
+                  text=True,
+              ).strip()
+              changed_files = build_changed_files(base_ref)
+              if not changed_files:
+                  print("No file diffs detected against main; skipping commit.")
+                  sys.exit(0)
+
+              payload = {
+                  "query": query,
+                  "variables": {
+                      "input": {
+                          "branch": {
+                              "repositoryNameWithOwner": repo,
+                              "branchName": "main",
+                          },
+                          "message": {
+                              "headline": f"chore(release): sync update.json for {version} [skip ci]",
+                          },
+                          "fileChanges": {
+                              "additions": changed_files,
+                          },
+                          "expectedHeadOid": head_oid,
+                      }
+                  },
+              }
+
+              proc = subprocess.run(
+                  ["gh", "api", "graphql", "--input", "-"],
+                  input=json.dumps(payload),
+                  text=True,
+                  capture_output=True,
+              )
+              if proc.returncode == 0:
+                  resp = json.loads(proc.stdout or "{}")
+                  if not resp.get("errors"):
+                      commit_info = resp["data"]["createCommitOnBranch"]["commit"]
+                      print(f"Created verified commit {commit_info['oid']}: {commit_info['url']}")
+                      sys.exit(0)
+                  err_detail = json.dumps(resp["errors"], ensure_ascii=False)
+              else:
+                  err_detail = (proc.stderr or proc.stdout).strip()
+
+              if attempt == 1 and (
+                  "Expected branch to point to" in err_detail
+                  or "expectedHeadOid" in err_detail
+              ):
+                  print(f"HEAD advanced concurrently, refetching main and retrying once ({err_detail})...")
+                  continue
+
+              print(
+                  f"::error::GraphQL commit to 'main' failed ({err_detail}). "
+                  "If PR-only branch rulesets are active, configure RELEASE_SYNC_TOKEN in Secrets "
+                  "(added to Ruleset Bypass list) or update update.json via PR.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY

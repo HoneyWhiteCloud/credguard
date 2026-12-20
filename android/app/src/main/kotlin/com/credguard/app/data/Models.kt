@@ -1,25 +1,27 @@
 package com.credguard.app.data
 
+import androidx.annotation.StringRes
+import com.credguard.app.R
 import org.json.JSONArray
 import org.json.JSONObject
 
-enum class MainTab(val route: String, val label: String) {
-    OVERVIEW("overview", "总览"),
-    SCOPE("scope", "范围"),
-    POLICY("policy", "策略"),
-    LOGS("logs", "日志"),
+enum class MainTab(val route: String, @StringRes val labelRes: Int) {
+    OVERVIEW("overview", R.string.tab_overview),
+    SCOPE("scope", R.string.tab_scope),
+    POLICY("policy", R.string.tab_policy),
+    LOGS("logs", R.string.tab_logs),
 }
 
 enum class PresetId {
-    STRICT,
     BALANCED,
     MINIMAL,
+    STRICT,
 }
 
 data class GranularityPreset(
     val id: PresetId,
-    val label: String,
-    val description: String,
+    @StringRes val labelRes: Int,
+    @StringRes val descriptionRes: Int,
 )
 
 val ALL_SYSCALLS = listOf(
@@ -39,7 +41,7 @@ val ALL_NOTIFY_EVENTS = listOf(
     "module_load",
     "selinux_write_enforce",
     "selinux_permissive_initial",
-    "selinux_became_permissive",
+    "selinux_permissive",
     "privileged_exec",
     "ktls_attach",
     "file_integrity_mismatch",
@@ -86,24 +88,26 @@ val DEFAULT_ALLOWED_EXES = listOf(
     "/data/adb/ksud",
     "/data/adb/ksu/bin/ksud",
     "/data/adb/magisk/magisk",
+    "/data/adb/magisk/magisk64",
+    "/data/adb/magisk/magisk32",
     "/data/adb/ap/bin/apd",
 )
 
 val GRANULARITY_PRESETS = listOf(
     GranularityPreset(
-        id = PresetId.STRICT,
-        label = "严格全监控",
-        description = "覆盖 App / Shell / System / Isolated、全部 8 类系统调用、LKM、kTLS 与实时完整性校验",
-    ),
-    GranularityPreset(
         id = PresetId.BALANCED,
-        label = "均衡日常 (推荐)",
-        description = "覆盖 App / Shell / Isolated + 全部高危链监控，并启用 ART 启动降噪与按 UID+comm 合并",
+        labelRes = R.string.preset_balanced_label,
+        descriptionRes = R.string.preset_balanced_desc,
     ),
     GranularityPreset(
         id = PresetId.MINIMAL,
-        label = "仅核心提权",
-        description = "只保留 UID 提权、LKM、SELinux 与异常特权执行，关闭高频 syscall 采样实现最低功耗",
+        labelRes = R.string.preset_minimal_label,
+        descriptionRes = R.string.preset_minimal_desc,
+    ),
+    GranularityPreset(
+        id = PresetId.STRICT,
+        labelRes = R.string.preset_strict_label,
+        descriptionRes = R.string.preset_strict_desc,
     ),
 )
 
@@ -114,7 +118,7 @@ data class CredGuardConfig(
     val uidMin: Int = 10_000,
     val uidMax: Int = 99_999,
     val targetUidMax: Int = 9_999,
-    val watchRawSysExit: Boolean = true,
+    val watchRawSysExit: Boolean = false,
     val watchModuleLoad: Boolean = true,
     val watchSelinuxWrite: Boolean = true,
     val watchKtls: Boolean = true,
@@ -125,7 +129,7 @@ data class CredGuardConfig(
     val rateLimitByUidComm: Boolean = true,
     val suppressArtStartupNoise: Boolean = true,
     val maxLogBytes: Long = 5L * 1024L * 1024L,
-    val selinuxPollSecs: Long = 5L,
+    val selinuxPollSecs: Long = 0L,
     val integrityPollSecs: Long = 15L,
     val integrityFiles: List<String> = DEFAULT_INTEGRITY_FILES,
     val watchedParentDaemons: List<String> = DEFAULT_PARENT_DAEMONS,
@@ -137,6 +141,10 @@ data class CredGuardConfig(
     val notifyCooldownSecs: Long = 3L,
     val notifyTagMode: String = "per_event",
     val notifyEvents: List<String> = emptyList(),
+    val autoAllowSelfAndManagers: Boolean = true,
+    val autoAllowRootGrantedApps: Boolean = true,
+    val enhancedMode: Boolean = false,
+    val language: String = "auto",
     val allowedEscalationUids: List<Int> = emptyList(),
     val allowedEscalationExes: List<String> = DEFAULT_ALLOWED_EXES,
     val allowedEscalationComms: List<String> = emptyList(),
@@ -172,6 +180,10 @@ data class CredGuardConfig(
         put("notify_cooldown_secs", notifyCooldownSecs)
         put("notify_tag_mode", notifyTagMode)
         put("notify_events", JSONArray(notifyEvents))
+        put("auto_allow_self_and_managers", autoAllowSelfAndManagers)
+        put("auto_allow_root_granted_apps", autoAllowRootGrantedApps)
+        put("enhanced_mode", enhancedMode)
+        put("language", language)
         put("allowed_escalation_uids", JSONArray(allowedEscalationUids))
         put("allowed_escalation_exes", JSONArray(allowedEscalationExes))
         put("allowed_escalation_comms", JSONArray(allowedEscalationComms))
@@ -228,6 +240,10 @@ data class CredGuardConfig(
                 notifyCooldownSecs = obj.optLong("notify_cooldown_secs", def.notifyCooldownSecs),
                 notifyTagMode = obj.optStringOrNull("notify_tag_mode") ?: def.notifyTagMode,
                 notifyEvents = obj.optJSONArray("notify_events")?.toStringList() ?: def.notifyEvents,
+                autoAllowSelfAndManagers = obj.optBoolean("auto_allow_self_and_managers", def.autoAllowSelfAndManagers),
+                autoAllowRootGrantedApps = obj.optBoolean("auto_allow_root_granted_apps", def.autoAllowRootGrantedApps),
+                enhancedMode = obj.optBoolean("enhanced_mode", def.enhancedMode),
+                language = obj.optStringOrNull("language") ?: def.language,
                 allowedEscalationUids = obj.optJSONArray("allowed_escalation_uids")?.toIntList() ?: def.allowedEscalationUids,
                 allowedEscalationExes = obj.optJSONArray("allowed_escalation_exes")?.toStringList() ?: def.allowedEscalationExes,
                 allowedEscalationComms = obj.optJSONArray("allowed_escalation_comms")?.toStringList() ?: def.allowedEscalationComms,
@@ -245,6 +261,7 @@ fun applyPreset(cfg: CredGuardConfig, preset: PresetId): CredGuardConfig = when 
         uidMin = 1_000,
         uidMax = 99_999,
         targetUidMax = 9_999,
+        enhancedMode = true,
         watchRawSysExit = true,
         watchModuleLoad = true,
         watchSelinuxWrite = true,
@@ -263,7 +280,8 @@ fun applyPreset(cfg: CredGuardConfig, preset: PresetId): CredGuardConfig = when 
         uidMin = 10_000,
         uidMax = 99_999,
         targetUidMax = 9_999,
-        watchRawSysExit = true,
+        enhancedMode = false,
+        watchRawSysExit = false,
         watchModuleLoad = true,
         watchSelinuxWrite = true,
         watchKtls = true,
@@ -273,7 +291,7 @@ fun applyPreset(cfg: CredGuardConfig, preset: PresetId): CredGuardConfig = when 
         rateLimitByUidComm = true,
         rateLimitSecs = 10L,
         integrityPollSecs = 15L,
-        selinuxPollSecs = 5L,
+        selinuxPollSecs = 0L,
     )
     PresetId.MINIMAL -> cfg.copy(
         watchShellUid = true,
@@ -282,7 +300,8 @@ fun applyPreset(cfg: CredGuardConfig, preset: PresetId): CredGuardConfig = when 
         uidMin = 10_000,
         uidMax = 99_999,
         targetUidMax = 0,
-        watchRawSysExit = true,
+        enhancedMode = false,
+        watchRawSysExit = false,
         watchModuleLoad = true,
         watchSelinuxWrite = true,
         watchKtls = false,
@@ -292,25 +311,73 @@ fun applyPreset(cfg: CredGuardConfig, preset: PresetId): CredGuardConfig = when 
         rateLimitByUidComm = true,
         rateLimitSecs = 15L,
         integrityPollSecs = 30L,
-        selinuxPollSecs = 10L,
+        selinuxPollSecs = 0L,
     )
 }
 
 fun inferPreset(cfg: CredGuardConfig): PresetId? = when {
-    cfg.watchSystemUid &&
+    cfg.enhancedMode &&
+        cfg.watchSystemUid &&
         cfg.uidMin == 1_000 &&
         cfg.watchedSyscalls.size == ALL_SYSCALLS.size &&
         !cfg.suppressArtStartupNoise -> PresetId.STRICT
-    !cfg.watchSystemUid &&
+    !cfg.enhancedMode &&
+        !cfg.watchRawSysExit &&
+        !cfg.watchSystemUid &&
         cfg.watchShellUid &&
         cfg.uidMin == 10_000 &&
         cfg.uidMax == 99_999 &&
         cfg.watchedSyscalls.size == ALL_SYSCALLS.size &&
         cfg.suppressArtStartupNoise -> PresetId.BALANCED
-    !cfg.watchSystemUid &&
+    !cfg.enhancedMode &&
+        !cfg.watchRawSysExit &&
+        !cfg.watchSystemUid &&
         cfg.watchedSyscalls.isEmpty() &&
         cfg.targetUidMax == 0 -> PresetId.MINIMAL
     else -> null
+}
+
+data class AutoAllowEntry(
+    val appId: Int,
+    val packageName: String,
+    val source: String,
+) {
+    companion object {
+        fun fromJsonArray(raw: String): List<AutoAllowEntry> = runCatching {
+            val start = raw.indexOf('[')
+            val end = raw.lastIndexOf(']')
+            if (start < 0 || end <= start) return emptyList()
+            val arr = JSONArray(raw.substring(start, end + 1))
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val appId = o.optInt("app_id", -1)
+                    if (appId >= 0) {
+                        add(
+                            AutoAllowEntry(
+                                appId = appId,
+                                packageName = o.optString("package", ""),
+                                source = o.optString("source", "auto"),
+                            ),
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+}
+
+@StringRes
+fun allowSourceLabelRes(source: String?): Int = when (source) {
+    "self_app" -> R.string.allow_src_self
+    "root_manager" -> R.string.allow_src_root_manager
+    "dynamic_manager" -> R.string.allow_src_dynamic_manager
+    "ksu_allowlist" -> R.string.allow_src_ksu
+    "magisk_allowlist" -> R.string.allow_src_magisk
+    "apatch_allowlist" -> R.string.allow_src_apatch
+    "manual_whitelist" -> R.string.allow_src_manual
+    "trusted_session", "self_daemon" -> R.string.allow_src_session
+    else -> R.string.badge_suppressed
 }
 
 data class ResolvedAppInfo(
@@ -318,6 +385,13 @@ data class ResolvedAppInfo(
     val label: String,
     val packageName: String? = null,
     val isSystem: Boolean = false,
+)
+
+data class InstalledAppItem(
+    val uid: Int,
+    val label: String,
+    val packageName: String,
+    val isSystem: Boolean,
 )
 
 data class DaemonStatus(
@@ -371,6 +445,7 @@ data class EventRecord(
     val gid: Int? = null,
     val comm: String? = null,
     val suppressed: Boolean = false,
+    val allowSource: String? = null,
     val suppressedRepeats: Long? = null,
     val selinuxEnforce: Int? = null,
     val integrity: IntegrityViolation? = null,
@@ -418,6 +493,7 @@ data class EventRecord(
                     gid = obj.optIntOrNull("gid"),
                     comm = obj.optStringOrNull("comm"),
                     suppressed = obj.optBoolean("suppressed", false),
+                    allowSource = obj.optStringOrNull("allow_source"),
                     suppressedRepeats = obj.optLongOrNull("suppressed_repeats"),
                     selinuxEnforce = obj.optIntOrNull("selinux_enforce"),
                     integrity = integrity,

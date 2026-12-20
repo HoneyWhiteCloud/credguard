@@ -200,7 +200,10 @@ fn save_cached_hashes(cache_path: &Path, boot_id: &str, hashes: HashMap<String, 
             }
         }
         Err(err) => {
-            warn!("Failed to create baseline cache {}: {err}", cache_path.display());
+            warn!(
+                "Failed to create baseline cache {}: {err}",
+                cache_path.display()
+            );
         }
     }
 }

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CredGuard 靶机</string>
+    <string name="probe_status_ready">就绪 (%1$s)</string>
+    <string name="probe_status_missing">缺失/不可执行: %1$s</string>
+    <string name="probe_bin_label">探针二进制: %1$s</string>
+    <string name="probe_desc">无害测试靶机：仅从普通应用沙箱（uid &gt;= 10000）触发内核 syscall 入口或 127.0.0.1 回环 kTLS 供 CredGuard 验收，不利用漏洞、不修改系统文件。</string>
+    <string name="probe_btn_run_all">一键运行全部测试（逐项子进程隔离）</string>
+    <string name="probe_btn_ktls">kTLS 挂载 (CRITICAL)</string>
+    <string name="probe_btn_su">尝试 su -c id (提权)</string>
+    <string name="probe_log_title">执行日志</string>
+    <string name="probe_btn_clear">清空输出</string>
+    <string name="probe_log_hint_cleared">点击上方按钮触发真实系统调用…</string>
+    <string name="probe_log_hint_ready">就绪。点击上方按钮触发真实系统调用或提权探测…</string>
+    <string name="probe_log_batch_start">=== 开始全量无害探测（每项独立子进程）===</string>
+    <string name="probe_err_missing_bin">[%1$s] ERROR: 找不到可执行探针 %2$s</string>
+    <string name="probe_note_seccomp"> (SIGSYS: 已被 Android seccomp 拦截，内核入口已被探针捕获)</string>
+</resources>

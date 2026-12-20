@@ -73,6 +73,14 @@ pub struct Config {
     pub notify_tag_mode: String,
     /// Optional explicit event list for notifications (empty = notify on all matching severity).
     pub notify_events: Vec<String>,
+    /// Automatically allow CredGuard itself and known/dynamic Root managers (`packages.list`, APK v2 cert, Magisk requester).
+    pub auto_allow_self_and_managers: bool,
+    /// Automatically allow apps already granted Root in KernelSU/BakaSU `.allowlist`, Magisk `magisk.db`, or APatch `package_config`.
+    pub auto_allow_root_granted_apps: bool,
+    /// Enhanced Mode: enables global `raw_syscalls:sys_exit` DKOM sweep, active SELinux polling, and full-event SELinux context capture (higher overhead & detection surface).
+    pub enhanced_mode: bool,
+    /// Notification fallback language: `"auto"`, `"zh-CN"`, `"zh-TW"`, or `"en"`.
+    pub language: String,
     /// App/Shell UIDs allowed to trigger root/system escalation (recorded with `suppressed = true`).
     pub allowed_escalation_uids: Vec<u32>,
     /// Exact executable paths allowed to perform UID escalation (e.g. `su`, `ksud`, `magisk`).
@@ -93,7 +101,7 @@ impl Default for Config {
             uid_min: 10_000,
             uid_max: 99_999,
             target_uid_max: 9_999,
-            watch_raw_sys_exit: true,
+            watch_raw_sys_exit: false,
             watch_module_load: true,
             watch_selinux_write: true,
             watch_ktls: true,
@@ -113,7 +121,7 @@ impl Default for Config {
             rate_limit_by_uid_comm: true,
             suppress_art_startup_noise: true,
             max_log_bytes: 5 * 1024 * 1024,
-            selinux_poll_secs: 5,
+            selinux_poll_secs: 0,
             integrity_poll_secs: 15,
             integrity_files: vec![
                 "/system/bin/iptables".to_string(),
@@ -146,6 +154,10 @@ impl Default for Config {
             notify_cooldown_secs: 3,
             notify_tag_mode: "per_event".to_string(),
             notify_events: Vec::new(),
+            auto_allow_self_and_managers: true,
+            auto_allow_root_granted_apps: true,
+            enhanced_mode: false,
+            language: "auto".to_string(),
             allowed_escalation_uids: Vec::new(),
             allowed_escalation_exes: vec![
                 "/system/bin/su".to_string(),
@@ -153,6 +165,8 @@ impl Default for Config {
                 "/data/adb/ksud".to_string(),
                 "/data/adb/ksu/bin/ksud".to_string(),
                 "/data/adb/magisk/magisk".to_string(),
+                "/data/adb/magisk/magisk64".to_string(),
+                "/data/adb/magisk/magisk32".to_string(),
                 "/data/adb/ap/bin/apd".to_string(),
             ],
             allowed_escalation_comms: Vec::new(),
@@ -225,6 +239,31 @@ impl Config {
         } else {
             "per_event".to_string()
         };
+        self.language = match self.language.trim() {
+            "zh-CN" | "zh_CN" | "zh-Hans" => "zh-CN".to_string(),
+            "zh-TW" | "zh_TW" | "zh-HK" | "zh_HK" | "zh-Hant" => "zh-TW".to_string(),
+            "en" | "en-US" | "en_US" => "en".to_string(),
+            _ => "auto".to_string(),
+        };
+    }
+
+    /// Returns whether `raw_syscalls:sys_exit` should be attached at runtime.
+    pub fn effective_watch_raw_sys_exit(&self) -> bool {
+        self.watch_raw_sys_exit || self.enhanced_mode
+    }
+
+    /// Computes effective SELinux polling interval in seconds.
+    pub fn effective_selinux_poll_secs(&self, selinux_kprobe_attached: bool) -> u64 {
+        if self.selinux_poll_secs > 0 {
+            return self.selinux_poll_secs;
+        }
+        if self.enhanced_mode {
+            return 5;
+        }
+        if self.watch_selinux_write && !selinux_kprobe_attached {
+            return 10;
+        }
+        0
     }
 
     /// Atomically writes validated TOML configuration to `path` with `0600` permissions.
@@ -283,16 +322,13 @@ impl Config {
     }
 
     /// Returns `true` if the event matches a configured allowlist entry.
-    pub fn is_allowed(
-        &self,
-        kind: EventKind,
-        old_uid: u32,
-        comm: &str,
-        exe: Option<&str>,
-    ) -> bool {
+    pub fn is_allowed(&self, kind: EventKind, old_uid: u32, comm: &str, exe: Option<&str>) -> bool {
         match kind {
             EventKind::UidEscalation | EventKind::CommitCreds => {
-                if self.allowed_escalation_uids.contains(&old_uid) {
+                let app_id = old_uid % credguard_common::AID_USER_OFFSET;
+                if self.allowed_escalation_uids.iter().any(|&u| {
+                    u == old_uid || (u < credguard_common::AID_USER_OFFSET && u == app_id)
+                }) {
                     return true;
                 }
                 if let Some(exe_path) = exe {
@@ -411,12 +447,7 @@ mod tests {
             .push("trusted_helper".to_string());
 
         assert!(cfg.is_allowed(EventKind::UidEscalation, 10_555, "sh", None));
-        assert!(cfg.is_allowed(
-            EventKind::CommitCreds,
-            10_200,
-            "su",
-            Some("/data/adb/ksud")
-        ));
+        assert!(cfg.is_allowed(EventKind::CommitCreds, 10_200, "su", Some("/data/adb/ksud")));
         assert!(cfg.is_allowed(EventKind::UidEscalation, 10_200, "trusted_helper", None));
         assert!(!cfg.is_allowed(
             EventKind::UidEscalation,
@@ -510,6 +541,28 @@ mod tests {
         assert_eq!(cfg.rate_limit_secs, 30);
         assert!(cfg.watch_shell_uid);
         assert!(cfg.watch_module_load);
+        assert!(!cfg.watch_raw_sys_exit);
+        assert!(!cfg.enhanced_mode);
+        assert_eq!(cfg.selinux_poll_secs, 0);
+        assert!(cfg.auto_allow_self_and_managers);
+        assert!(cfg.auto_allow_root_granted_apps);
+        assert_eq!(cfg.language, "auto");
         assert!(cfg.watched_syscalls.contains(&"splice".to_string()));
+    }
+
+    #[test]
+    fn enhanced_mode_controls_effective_intrusive_probes() {
+        let mut cfg = Config::default();
+        assert!(!cfg.effective_watch_raw_sys_exit());
+        assert_eq!(cfg.effective_selinux_poll_secs(true), 0);
+        assert_eq!(cfg.effective_selinux_poll_secs(false), 10);
+
+        cfg.enhanced_mode = true;
+        assert!(cfg.effective_watch_raw_sys_exit());
+        assert_eq!(cfg.effective_selinux_poll_secs(true), 5);
+
+        cfg.language = "zh_TW".to_string();
+        cfg.validate();
+        assert_eq!(cfg.language, "zh-TW");
     }
 }

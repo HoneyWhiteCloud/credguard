@@ -3,6 +3,29 @@ plugins {
   alias(libs.plugins.compose.compiler)
 }
 
+val resolvedVersionCode = (findProperty("credguardVersionCode") as String?)
+  ?.toIntOrNull()
+  ?: System.getenv("CREDGUARD_VERSION_CODE")?.toIntOrNull()
+  ?: 7
+val resolvedVersionName = (findProperty("credguardVersionName") as String?)
+  ?.takeIf { it.isNotBlank() }
+  ?: System.getenv("CREDGUARD_VERSION_NAME")?.takeIf { it.isNotBlank() }
+  ?: "0.4.0-beta.1"
+val resolvedChannelBadge = (findProperty("credguardChannelBadge") as String?)
+  ?.takeIf { it.isNotBlank() }
+  ?: System.getenv("CREDGUARD_CHANNEL_BADGE")?.takeIf { it.isNotBlank() }
+  ?: "[D]"
+
+val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+val keystoreAlias = System.getenv("ANDROID_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+val keystoreKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+val hasReleaseSigning = keystorePath != null &&
+  file(keystorePath).isFile &&
+  keystorePassword != null &&
+  keystoreAlias != null &&
+  keystoreKeyPassword != null
+
 android {
   namespace = "com.credguard.app"
   compileSdk = 36
@@ -10,15 +33,31 @@ android {
     applicationId = "com.credguard.app"
     minSdk = 31
     targetSdk = 36
-    versionCode = 7
-    versionName = "0.4.0-beta.1"
+    versionCode = resolvedVersionCode
+    versionName = resolvedVersionName
+    resValue("string", "app_version_badge", "v$resolvedVersionName $resolvedChannelBadge")
+  }
+
+  signingConfigs {
+    if (hasReleaseSigning) {
+      create("release") {
+        storeFile = file(keystorePath!!)
+        storePassword = keystorePassword
+        keyAlias = keystoreAlias
+        keyPassword = keystoreKeyPassword
+      }
+    }
   }
 
   buildTypes {
     release {
       isMinifyEnabled = true
       isShrinkResources = true
-      signingConfig = signingConfigs.getByName("debug")
+      signingConfig = if (hasReleaseSigning) {
+        signingConfigs.getByName("release")
+      } else {
+        signingConfigs.getByName("debug")
+      }
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }
@@ -30,6 +69,7 @@ android {
     compose = true
     aidl = false
     buildConfig = false
+    resValues = true
     shaders = false
   }
 

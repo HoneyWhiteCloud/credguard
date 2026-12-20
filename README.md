@@ -1,5 +1,9 @@
 # CredGuard
 
+[![CI](https://github.com/HoneyWhiteCloud/credguard/actions/workflows/ci.yml/badge.svg)](https://github.com/HoneyWhiteCloud/credguard/actions/workflows/ci.yml)
+[![Release](https://github.com/HoneyWhiteCloud/credguard/actions/workflows/release.yml/badge.svg)](https://github.com/HoneyWhiteCloud/credguard/actions/workflows/release.yml)
+[![Nightly](https://github.com/HoneyWhiteCloud/credguard/actions/workflows/nightly.yml/badge.svg)](https://github.com/HoneyWhiteCloud/credguard/actions/workflows/nightly.yml)
+
 面向已 Root Android 设备（Magisk / KernelSU / ReSukiSU / APatch）的轻量级 **eBPF 内核提权监控哨兵**，采用 **「纯后端守护模块 + 独立原生 Android App」** 前后端分离架构。
 
 > 名称含义：`Cred`（Linux 内核进程凭据 `struct cred`）+ `Guard`（哨兵守护），专注于检测内核态权限提升、容器/沙箱逃逸与提权后持久化篡改行为。
@@ -160,6 +164,25 @@ Release 构建默认开启 R8 代码与资源收缩（未配置正式发布签�
 /data/adb/modules/credguard/bin/credguard --dump-config-json
 /data/adb/modules/credguard/bin/credguard --reset-baseline
 ```
+
+---
+
+## 发布通道与自动化工作流（Neuro-Channel Release Spec）
+
+本项目严格遵循 **Neuro-Channel Release Spec** 神经递质六通道命名规范（底层 Git Tag 严格使用标准 SemVer，表层 Release 标题与紧凑徽章并列展示自定义名称与标准渠道锚点）：
+
+| 代号 | 中文名 | 英文名 | 对应标准渠道 | Git Tag 规则 | GitHub Release 属性 |
+| :---: | :--- | :--- | :--- | :--- | :--- |
+| `[A]` | 肾上腺素版 | `Adrenaline` | Hotfix（应急热修复） | `vX.Y.(Z+1)` 或预发布顺延 | 按基线决定（正式补丁为 `Release`，预发布热修为 `Pre-release`） |
+| `[C]` | 皮质醇版 | `Cortisol` | Canary（金丝雀） | `vX.Y.Z-alpha.0.YYYYMMDD` / `canary` | `Pre-release` |
+| `[M]` | 褪黑素版 | `Melatonin` | Nightly（每夜构建） | `vX.Y.Z-alpha.YYYYMMDD` / `nightly` | `Pre-release`（每日 02:00 UTC+8 自动构建） |
+| `[D]` | 多巴胺版 | `Dopamine` | Preview（预览版） | `vX.Y.Z-beta.N` / `vX.Y.Z-rc.N` | `Pre-release` |
+| `[E]` | 内啡肽版 | `Endorphin` | Stable（稳定版） | `vX.Y.Z` | `Latest Release`（自动同步 `update.json` 与 `CHANGELOG.md`） |
+| `[S]` | 血清素版 | `Serotonin` | LTS（长期支持版） | `vX.Y.Z`（`lts/vX.Y` 分支） | `Release`（独立维护线，不覆盖 `Latest`） |
+
+- **CI 门禁（`.github/workflows/ci.yml`）**：自动校验 LF 换行符、ShellCheck、Neuro-Channel 规范自测、`cargo fmt`/`clippy`/`test`、eBPF + `aarch64` 静态二进制 16KB 页对齐与剥离状态、Android 单元测试/Lint 及 `com.credguard.app` 零 `INTERNET` 权限安全门禁。
+- **正式发布（`.github/workflows/release.yml`）**：推送 `v*` 标签或手动触发（支持 `dry_run` 预检与通道选择）后，自动同步多端版本号与 `versionCode`、构建全套 4 件产物（模块 ZIP + 控制端 APK + 靶机 APK + `SHA256SUMS.txt`）、生成 GitHub SLSA Build Provenance 构建溯源证明，并在发布稳定版后通过 `.github/workflows/sync-update-json.yml` 自动签名提交更新 `update.json` 与 `CHANGELOG.md`。
+- **可选 APK 发布签名 Secrets**：在仓库 Secrets 中配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 即可自动启用正式签名（未配置时默认回退 debug 签名；可设置变量 `REQUIRE_RELEASE_KEYSTORE=1` 强制校验）。
 
 ---
 

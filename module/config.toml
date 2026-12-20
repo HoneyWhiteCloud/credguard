@@ -13,8 +13,12 @@ uid_max = 99999
 # 提权目标 UID 上限（0=仅盯 root，2000=root/system/shell，9999=全部非 App 特权 UID）
 target_uid_max = 9999
 
-# 是否挂载 raw_syscalls:sys_exit，用于捕获绕过 commit_creds() 的 DKOM 直接改 cred->uid 提权。
-watch_raw_sys_exit = true
+# 增强模式（默认关闭）：开启后会挂载全局 raw_syscalls:sys_exit、启用周期性 SELinux 轮询及全事件上下文采集。
+# 仅在需要深度 DKOM 兜底且可承担更高开销与环境检测暴露风险时开启。
+enhanced_mode = false
+
+# 是否挂载 raw_syscalls:sys_exit（默认关闭；开启增强模式或手动置 true 时启用）。
+watch_raw_sys_exit = false
 
 # 是否监控开机后的内核模块加载 (init_module / finit_module / module_load)
 watch_module_load = true
@@ -51,8 +55,8 @@ suppress_art_startup_noise = true
 # events.jsonl 单文件最大字节数（默认 5 MiB），超出后轮转为 events.jsonl.1
 max_log_bytes = 5242880
 
-# SELinux enforcing 状态轮询兜底间隔（秒），设为 0 可关闭
-selinux_poll_secs = 5
+# SELinux enforcing 状态轮询兜底间隔（秒），默认 0（仅依赖内核事件钩子，不周期读取 selinuxfs；增强模式下自动启用 5 秒轮询）
+selinux_poll_secs = 0
 
 # 关键只读系统二进制 SHA-256 完整性轮询间隔（秒），基线按 boot_id 持久化，设为 0 可关闭
 integrity_poll_secs = 15
@@ -96,6 +100,15 @@ notify_cooldown_secs = 3
 notify_tag_mode = "per_event"
 notify_events = []
 
+# 通知兜底语言（"auto" / "zh-CN" / "zh-TW" / "en"）
+language = "auto"
+
+# 自动放行 CredGuard 本体及已知/动态 Root 管理器（支持 BakaSU/SukiSU 动态管理器签名校验与 Magisk 隐藏管理器）
+auto_allow_self_and_managers = true
+
+# 自动放行已在 KernelSU/BakaSU/Magisk/APatch 中授予 Root 权限的应用
+auto_allow_root_granted_apps = true
+
 # 允许触发合法提权的 App/Shell UID 列表（命中的事件仍记录，但标记 suppressed = true）
 allowed_escalation_uids = []
 
@@ -106,6 +119,8 @@ allowed_escalation_exes = [
   "/data/adb/ksud",
   "/data/adb/ksu/bin/ksud",
   "/data/adb/magisk/magisk",
+  "/data/adb/magisk/magisk64",
+  "/data/adb/magisk/magisk32",
   "/data/adb/ap/bin/apd",
 ]
 

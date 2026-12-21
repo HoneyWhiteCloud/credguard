@@ -31,12 +31,14 @@ const BTF_KIND_ENUM64: u32 = 19;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelOffsets {
     pub source: &'static str,
+    pub cred_usage: u32,
     pub cred_uid: u32,
     pub cred_gid: u32,
     pub cred_suid: u32,
     pub cred_euid: u32,
     pub cred_fsuid: u32,
     pub cred_cap_permitted: Option<u32>,
+    pub cred_user_ns: Option<u32>,
     pub task_real_cred: u32,
     pub task_cred: u32,
 }
@@ -48,13 +50,15 @@ impl KernelOffsets {
         match Self::from_btf_path(Path::new(VMLINUX_BTF_PATH)) {
             Ok(offsets) => {
                 info!(
-                    "Resolved kernel struct offsets via BTF: cred(uid=+{}, gid=+{}, suid=+{}, euid=+{}, fsuid=+{}, cap_perm={:?}), task(real_cred=+{}, cred=+{})",
+                    "Resolved kernel struct offsets via BTF: cred(usage=+{0}, uid=+{1}, gid=+{2}, suid=+{3}, euid=+{4}, fsuid=+{5}, cap_perm={6:?}, user_ns={7:?}), task(real_cred=+{8}, cred=+{9})",
+                    offsets.cred_usage,
                     offsets.cred_uid,
                     offsets.cred_gid,
                     offsets.cred_suid,
                     offsets.cred_euid,
                     offsets.cred_fsuid,
                     offsets.cred_cap_permitted,
+                    offsets.cred_user_ns,
                     offsets.task_real_cred,
                     offsets.task_cred
                 );
@@ -181,12 +185,14 @@ impl KernelOffsets {
 
         Ok(Self {
             source: "runtime_calib",
+            cred_usage: 0,
             cred_uid,
             cred_gid: cred_uid + 4,
             cred_suid: cred_uid + 8,
             cred_euid: cred_uid + 16,
             cred_fsuid: cred_uid + 24,
             cred_cap_permitted: None,
+            cred_user_ns: None,
             task_real_cred,
             task_cred,
         })
@@ -233,12 +239,14 @@ pub fn parse_vmlinux_btf(bytes: &[u8]) -> anyhow::Result<KernelOffsets> {
     let types = &bytes[type_start..type_end];
     let strings = &bytes[str_start..str_end];
 
+    let mut cred_usage = None;
     let mut cred_uid = None;
     let mut cred_gid = None;
     let mut cred_suid = None;
     let mut cred_euid = None;
     let mut cred_fsuid = None;
     let mut cred_cap_permitted = None;
+    let mut cred_user_ns = None;
     let mut task_real_cred = None;
     let mut task_cred = None;
 
@@ -289,12 +297,14 @@ pub fn parse_vmlinux_btf(bytes: &[u8]) -> anyhow::Result<KernelOffsets> {
                     }
                     let byte_off = bit_off / 8;
                     match btf_str(strings, m_name_off) {
+                        Some("usage") => cred_usage = Some(byte_off),
                         Some("uid") => cred_uid = Some(byte_off),
                         Some("gid") => cred_gid = Some(byte_off),
                         Some("suid") => cred_suid = Some(byte_off),
                         Some("euid") => cred_euid = Some(byte_off),
                         Some("fsuid") => cred_fsuid = Some(byte_off),
                         Some("cap_permitted") => cred_cap_permitted = Some(byte_off),
+                        Some("user_ns") => cred_user_ns = Some(byte_off),
                         _ => {}
                     }
                 }
@@ -337,12 +347,14 @@ pub fn parse_vmlinux_btf(bytes: &[u8]) -> anyhow::Result<KernelOffsets> {
 
     let offsets = KernelOffsets {
         source: "btf",
+        cred_usage: cred_usage.unwrap_or(0),
         cred_uid: cred_uid.context("BTF missing cred.uid")?,
         cred_gid: cred_gid.context("BTF missing cred.gid")?,
         cred_suid: cred_suid.context("BTF missing cred.suid")?,
         cred_euid: cred_euid.context("BTF missing cred.euid")?,
         cred_fsuid: cred_fsuid.context("BTF missing cred.fsuid")?,
         cred_cap_permitted,
+        cred_user_ns,
         task_real_cred: task_real_cred.context("BTF missing task_struct.real_cred")?,
         task_cred: task_cred.context("BTF missing task_struct.cred")?,
     };
@@ -352,12 +364,14 @@ pub fn parse_vmlinux_btf(bytes: &[u8]) -> anyhow::Result<KernelOffsets> {
 }
 
 fn validate_offsets(o: &KernelOffsets) -> anyhow::Result<()> {
-    if o.cred_uid >= 256
+    if o.cred_usage >= 64
+        || o.cred_uid >= 256
         || o.cred_gid >= 256
         || o.cred_suid >= 256
         || o.cred_euid >= 256
         || o.cred_fsuid >= 256
         || o.cred_cap_permitted.is_some_and(|c| c >= 256)
+        || o.cred_user_ns.is_some_and(|u| u >= 512)
     {
         bail!("cred field offset out of sane range: {o:?}");
     }
@@ -413,12 +427,14 @@ mod tests {
         // struct cred
         let cred_name = add_str("cred");
         let cred_fields = [
+            ("usage", 0),
             ("uid", cred_uid_byte_off),
             ("gid", cred_uid_byte_off + 4),
             ("suid", cred_uid_byte_off + 8),
             ("euid", cred_uid_byte_off + 16),
             ("fsuid", cred_uid_byte_off + 24),
             ("cap_permitted", cred_uid_byte_off + 44),
+            ("user_ns", cred_uid_byte_off + 128),
         ];
         types.extend_from_slice(&cred_name.to_le_bytes());
         let cred_info = (kflag << 31) | (BTF_KIND_STRUCT << 24) | (cred_fields.len() as u32);
@@ -478,22 +494,26 @@ mod tests {
         let btf_6_1 = build_synthetic_btf(4, 0, 1920);
         let off1 = parse_vmlinux_btf(&btf_6_1).unwrap();
         assert_eq!(off1.source, "btf");
+        assert_eq!(off1.cred_usage, 0);
         assert_eq!(off1.cred_uid, 4);
         assert_eq!(off1.cred_gid, 8);
         assert_eq!(off1.cred_suid, 12);
         assert_eq!(off1.cred_euid, 20);
         assert_eq!(off1.cred_fsuid, 28);
         assert_eq!(off1.cred_cap_permitted, Some(48));
+        assert_eq!(off1.cred_user_ns, Some(132));
         assert_eq!(off1.task_real_cred, 1920);
         assert_eq!(off1.task_cred, 1928);
 
         // Linux >= 6.8 / Android 16 GKI 6.12 (atomic_long_t usage => cred.uid at +8, kflag=1)
         let btf_6_12 = build_synthetic_btf(8, 1, 2176);
         let off2 = parse_vmlinux_btf(&btf_6_12).unwrap();
+        assert_eq!(off2.cred_usage, 0);
         assert_eq!(off2.cred_uid, 8);
         assert_eq!(off2.cred_euid, 24);
         assert_eq!(off2.cred_fsuid, 32);
         assert_eq!(off2.cred_cap_permitted, Some(52));
+        assert_eq!(off2.cred_user_ns, Some(136));
         assert_eq!(off2.task_real_cred, 2176);
         assert_eq!(off2.task_cred, 2184);
     }

@@ -28,3 +28,6 @@ opt-level = 3
 lto = true
 debug = false
 overflow-checks = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(bpf_target_arch, values("aarch64"))'] }

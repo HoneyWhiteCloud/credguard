@@ -1,6 +1,11 @@
 #![no_std]
 #![no_main]
 
+#[cfg(all(target_arch = "bpf", not(bpf_target_arch = "aarch64")))]
+compile_error!(
+    "credguard-ebpf must be built with --cfg=bpf_target_arch=\"aarch64\" (ARM64 pt_regs layout)"
+);
+
 use core::ptr::{addr_of_mut, write_volatile};
 
 use aya_ebpf::{
@@ -15,12 +20,14 @@ use aya_ebpf::{
 use credguard_common::{
     classify_cred_transition, CredTransitionDecision, CredTransitionInput, CredUidQuad, Event,
     EventKind, UidFilter, AID_USER_OFFSET, CAP_SETUID_BIT, CFG_FLAG_CAP_OFF_VALID,
-    CFG_FLAG_OFFSETS_VALID, CFG_IDX_CRED_CAP_PERM_OFF, CFG_IDX_CRED_EUID_OFF,
-    CFG_IDX_CRED_FSUID_OFF, CFG_IDX_CRED_GID_OFF, CFG_IDX_CRED_SUID_OFF, CFG_IDX_CRED_UID_OFF,
-    CFG_IDX_DAEMON_TGID, CFG_IDX_FLAGS, CFG_IDX_TARGET_UID_MAX, CFG_IDX_TASK_CRED_OFF,
-    CFG_IDX_TASK_REAL_CRED_OFF, CFG_IDX_UID_MAX, CFG_IDX_UID_MIN, CFG_LEN,
-    CRED_FLAG_FULL_QUAD_VALID, CRED_FLAG_REAL_CRED_DIFFERED, CRED_FLAG_TID_ROOT_ORIGIN,
-    MAX_COMM_LEN,
+    CFG_FLAG_OFFSETS_VALID, CFG_FLAG_USER_NS_OFF_VALID, CFG_IDX_CRED_CAP_PERM_OFF,
+    CFG_IDX_CRED_EUID_OFF, CFG_IDX_CRED_FSUID_OFF, CFG_IDX_CRED_GID_OFF, CFG_IDX_CRED_SUID_OFF,
+    CFG_IDX_CRED_UID_OFF, CFG_IDX_CRED_USAGE_OFF, CFG_IDX_CRED_USER_NS_OFF, CFG_IDX_DAEMON_TGID,
+    CFG_IDX_FLAGS, CFG_IDX_TARGET_UID_MAX, CFG_IDX_TASK_CRED_OFF, CFG_IDX_TASK_REAL_CRED_OFF,
+    CFG_IDX_UID_MAX, CFG_IDX_UID_MIN, CFG_LEN, CRED_FLAG_FULL_QUAD_VALID,
+    CRED_FLAG_REAL_CRED_DIFFERED, CRED_FLAG_TID_ROOT_ORIGIN, DIAG_REASON_BAD_PTR,
+    DIAG_REASON_BAD_UID, DIAG_REASON_BAD_USAGE, DIAG_REASON_BAD_USER_NS, DIAG_REASON_READ_FAIL,
+    MAX_COMM_LEN, MAX_SANE_CRED_USAGE,
 };
 
 #[link_section = "license"]
@@ -29,6 +36,8 @@ static LICENSE: [u8; 4] = *b"GPL\0";
 
 /// Minimum interval (5s) between `UidRestoration` ringbuf emissions for the same TID.
 const RESTORATION_KERNEL_DEDUP_NS: u64 = 5_000_000_000;
+/// Minimum interval (5s) between global `InvalidCredRead` diagnostic emissions.
+const INVALID_CRED_DIAG_DEDUP_NS: u64 = 5_000_000_000;
 /// Maximum lifetime (1h) for a recorded per-TID root-drop origin marker.
 const ROOT_ORIGIN_TTL_NS: u64 = 3_600_000_000_000;
 
@@ -59,12 +68,15 @@ impl TidCredState {
 struct KernelCredOffsets {
     valid: bool,
     cap_valid: bool,
+    user_ns_valid: bool,
+    cred_usage: u64,
     cred_uid: u64,
     cred_gid: u64,
     cred_suid: u64,
     cred_euid: u64,
     cred_fsuid: u64,
     cred_cap_perm: u64,
+    cred_user_ns: u64,
     task_real_cred: u64,
     task_cred: u64,
 }
@@ -97,6 +109,10 @@ static CONFIG: Array<u32> = Array::with_max_entries(CFG_LEN as u32, 0);
 #[map]
 static CALIB: Array<u64> = Array::with_max_entries(8, 0);
 
+/// Single-slot timestamp rate limiter for `InvalidCredRead` diagnostic events.
+#[map]
+static DIAG_LAST_NS: Array<u64> = Array::with_max_entries(1, 0);
+
 #[inline(always)]
 fn is_daemon_process(pid_tgid: u64) -> bool {
     let tgid = (pid_tgid >> 32) as u32;
@@ -125,38 +141,56 @@ fn load_uid_filter() -> UidFilter {
 fn load_offsets(flags: u32) -> KernelCredOffsets {
     let valid = (flags & CFG_FLAG_OFFSETS_VALID) != 0;
     let cap_valid = valid && (flags & CFG_FLAG_CAP_OFF_VALID) != 0;
+    let user_ns_valid = valid && (flags & CFG_FLAG_USER_NS_OFF_VALID) != 0;
     KernelCredOffsets {
         valid,
         cap_valid,
+        user_ns_valid,
+        cred_usage: CONFIG.get(CFG_IDX_CRED_USAGE_OFF).copied().unwrap_or(0) as u64,
         cred_uid: CONFIG.get(CFG_IDX_CRED_UID_OFF).copied().unwrap_or(0) as u64,
         cred_gid: CONFIG.get(CFG_IDX_CRED_GID_OFF).copied().unwrap_or(0) as u64,
         cred_suid: CONFIG.get(CFG_IDX_CRED_SUID_OFF).copied().unwrap_or(0) as u64,
         cred_euid: CONFIG.get(CFG_IDX_CRED_EUID_OFF).copied().unwrap_or(0) as u64,
         cred_fsuid: CONFIG.get(CFG_IDX_CRED_FSUID_OFF).copied().unwrap_or(0) as u64,
         cred_cap_perm: CONFIG.get(CFG_IDX_CRED_CAP_PERM_OFF).copied().unwrap_or(0) as u64,
+        cred_user_ns: CONFIG.get(CFG_IDX_CRED_USER_NS_OFF).copied().unwrap_or(0) as u64,
         task_real_cred: CONFIG.get(CFG_IDX_TASK_REAL_CRED_OFF).copied().unwrap_or(0) as u64,
         task_cred: CONFIG.get(CFG_IDX_TASK_CRED_OFF).copied().unwrap_or(0) as u64,
     }
 }
 
 #[inline(always)]
-fn read_cred_fields(
+fn is_valid_kernel_ptr(ptr: u64) -> bool {
+    // ARM64 TTBR1 kernel virtual addresses always have bit 55 set (even under TBI/KASAN/MTE),
+    // and both `struct cred` and `struct user_namespace` are 8-byte aligned.
+    ptr != 0 && (ptr & 0x7) == 0 && (ptr & (1u64 << 55)) != 0
+}
+
+#[inline(always)]
+fn read_cred_usage(cred_ptr: u64, off: &KernelCredOffsets) -> Result<u64, i32> {
+    if off.cred_uid >= 8 {
+        // Linux >= 6.8 (e.g. GKI 6.12): `atomic_long_t usage` (8 bytes).
+        unsafe { bpf_probe_read_kernel::<u64>((cred_ptr + off.cred_usage) as *const u64) }
+    } else {
+        // Linux <= 6.6: `atomic_t usage` (4 bytes).
+        unsafe { bpf_probe_read_kernel::<u32>((cred_ptr + off.cred_usage) as *const u32) }
+            .map(|v| v as u64)
+    }
+}
+
+#[inline(always)]
+fn read_cred_fields_res(
     cred_ptr: u64,
     off: &KernelCredOffsets,
-) -> Option<(CredUidQuad, u32, Option<bool>)> {
+) -> Result<(CredUidQuad, u32, Option<bool>), i32> {
     if cred_ptr == 0 {
-        return None;
+        return Err(-14);
     }
-    let uid =
-        unsafe { bpf_probe_read_kernel::<u32>((cred_ptr + off.cred_uid) as *const u32) }.ok()?;
-    let gid =
-        unsafe { bpf_probe_read_kernel::<u32>((cred_ptr + off.cred_gid) as *const u32) }.ok()?;
-    let suid =
-        unsafe { bpf_probe_read_kernel::<u32>((cred_ptr + off.cred_suid) as *const u32) }.ok()?;
-    let euid =
-        unsafe { bpf_probe_read_kernel::<u32>((cred_ptr + off.cred_euid) as *const u32) }.ok()?;
-    let fsuid =
-        unsafe { bpf_probe_read_kernel::<u32>((cred_ptr + off.cred_fsuid) as *const u32) }.ok()?;
+    let uid = unsafe { bpf_probe_read_kernel::<u32>((cred_ptr + off.cred_uid) as *const u32) }?;
+    let gid = unsafe { bpf_probe_read_kernel::<u32>((cred_ptr + off.cred_gid) as *const u32) }?;
+    let suid = unsafe { bpf_probe_read_kernel::<u32>((cred_ptr + off.cred_suid) as *const u32) }?;
+    let euid = unsafe { bpf_probe_read_kernel::<u32>((cred_ptr + off.cred_euid) as *const u32) }?;
+    let fsuid = unsafe { bpf_probe_read_kernel::<u32>((cred_ptr + off.cred_fsuid) as *const u32) }?;
     let has_cap_setuid = if off.cap_valid {
         unsafe { bpf_probe_read_kernel::<u32>((cred_ptr + off.cred_cap_perm) as *const u32) }
             .ok()
@@ -164,7 +198,7 @@ fn read_cred_fields(
     } else {
         None
     };
-    Some((
+    Ok((
         CredUidQuad {
             uid,
             euid,
@@ -174,6 +208,14 @@ fn read_cred_fields(
         gid,
         has_cap_setuid,
     ))
+}
+
+#[inline(always)]
+fn read_cred_fields(
+    cred_ptr: u64,
+    off: &KernelCredOffsets,
+) -> Option<(CredUidQuad, u32, Option<bool>)> {
+    read_cred_fields_res(cred_ptr, off).ok()
 }
 
 #[inline(always)]
@@ -227,6 +269,96 @@ fn emit_event_with_creds(args: &EmitArgs) {
             write_volatile(comm_u64, 0);
             write_volatile(comm_u64.add(1), 0);
         }
+
+        write_volatile(addr_of_mut!((*ptr).diag.old_cred_ptr), 0);
+        write_volatile(addr_of_mut!((*ptr).diag.new_cred_ptr), 0);
+        write_volatile(addr_of_mut!((*ptr).diag.old_user_ns), 0);
+        write_volatile(addr_of_mut!((*ptr).diag.new_user_ns), 0);
+        write_volatile(addr_of_mut!((*ptr).diag.new_usage), 0);
+        write_volatile(addr_of_mut!((*ptr).diag.regs[0]), 0);
+        write_volatile(addr_of_mut!((*ptr).diag.regs[1]), 0);
+        write_volatile(addr_of_mut!((*ptr).diag.regs[2]), 0);
+        write_volatile(addr_of_mut!((*ptr).diag.regs[3]), 0);
+        write_volatile(addr_of_mut!((*ptr).diag.diag_reason), 0);
+        write_volatile(addr_of_mut!((*ptr).diag.read_err), 0);
+    }
+    entry.submit(0);
+}
+
+struct InvalidCredDiagArgs {
+    pid_tgid: u64,
+    ts_ns: u64,
+    old_cred_ptr: u64,
+    new_cred_ptr: u64,
+    old_quad: CredUidQuad,
+    new_quad: CredUidQuad,
+    new_gid: u32,
+    old_user_ns: u64,
+    new_user_ns: u64,
+    new_usage: u64,
+    diag_reason: u32,
+    read_err: i32,
+}
+
+#[inline(always)]
+fn emit_invalid_cred_diag(ctx: &ProbeContext, args: &InvalidCredDiagArgs) {
+    let last_ns = DIAG_LAST_NS.get(0).copied().unwrap_or(0);
+    if last_ns != 0 && args.ts_ns.saturating_sub(last_ns) < INVALID_CRED_DIAG_DEDUP_NS {
+        return;
+    }
+    if let Some(slot) = DIAG_LAST_NS.get_ptr_mut(0) {
+        unsafe {
+            *slot = args.ts_ns;
+        }
+    }
+
+    let Some(mut entry) = EVENTS.reserve::<Event>(0) else {
+        return;
+    };
+
+    let reg0 = ctx.arg::<u64>(0).unwrap_or(0);
+    let reg1 = ctx.arg::<u64>(1).unwrap_or(0);
+    let reg2 = ctx.arg::<u64>(2).unwrap_or(0);
+    let reg3 = ctx.arg::<u64>(3).unwrap_or(0);
+
+    let ptr = entry.as_mut_ptr();
+    unsafe {
+        write_volatile(addr_of_mut!((*ptr).ts_ns), args.ts_ns);
+        write_volatile(addr_of_mut!((*ptr).kind), EventKind::InvalidCredRead as u32);
+        write_volatile(addr_of_mut!((*ptr).pid), (args.pid_tgid >> 32) as u32);
+        write_volatile(addr_of_mut!((*ptr).tid), args.pid_tgid as u32);
+        write_volatile(addr_of_mut!((*ptr).gid), args.new_gid);
+        write_volatile(addr_of_mut!((*ptr).old_uid), args.old_quad.uid);
+        write_volatile(addr_of_mut!((*ptr).new_uid), args.new_quad.uid);
+        write_volatile(addr_of_mut!((*ptr).old_cred.uid), args.old_quad.uid);
+        write_volatile(addr_of_mut!((*ptr).old_cred.euid), args.old_quad.euid);
+        write_volatile(addr_of_mut!((*ptr).old_cred.suid), args.old_quad.suid);
+        write_volatile(addr_of_mut!((*ptr).old_cred.fsuid), args.old_quad.fsuid);
+        write_volatile(addr_of_mut!((*ptr).new_cred.uid), args.new_quad.uid);
+        write_volatile(addr_of_mut!((*ptr).new_cred.euid), args.new_quad.euid);
+        write_volatile(addr_of_mut!((*ptr).new_cred.suid), args.new_quad.suid);
+        write_volatile(addr_of_mut!((*ptr).new_cred.fsuid), args.new_quad.fsuid);
+        write_volatile(addr_of_mut!((*ptr).real_cred_uid), args.old_quad.uid);
+        write_volatile(addr_of_mut!((*ptr).cred_flags), CRED_FLAG_FULL_QUAD_VALID);
+
+        let comm_ptr = addr_of_mut!((*ptr).comm);
+        if generated::bpf_get_current_comm(comm_ptr.cast(), MAX_COMM_LEN as u32) < 0 {
+            let comm_u64 = comm_ptr.cast::<u64>();
+            write_volatile(comm_u64, 0);
+            write_volatile(comm_u64.add(1), 0);
+        }
+
+        write_volatile(addr_of_mut!((*ptr).diag.old_cred_ptr), args.old_cred_ptr);
+        write_volatile(addr_of_mut!((*ptr).diag.new_cred_ptr), args.new_cred_ptr);
+        write_volatile(addr_of_mut!((*ptr).diag.old_user_ns), args.old_user_ns);
+        write_volatile(addr_of_mut!((*ptr).diag.new_user_ns), args.new_user_ns);
+        write_volatile(addr_of_mut!((*ptr).diag.new_usage), args.new_usage);
+        write_volatile(addr_of_mut!((*ptr).diag.regs[0]), reg0);
+        write_volatile(addr_of_mut!((*ptr).diag.regs[1]), reg1);
+        write_volatile(addr_of_mut!((*ptr).diag.regs[2]), reg2);
+        write_volatile(addr_of_mut!((*ptr).diag.regs[3]), reg3);
+        write_volatile(addr_of_mut!((*ptr).diag.diag_reason), args.diag_reason);
+        write_volatile(addr_of_mut!((*ptr).diag.read_err), args.read_err);
     }
     entry.submit(0);
 }
@@ -560,12 +692,134 @@ pub fn kp_commit_creds(ctx: ProbeContext) -> u32 {
     let Some((old_quad, _, _)) = read_cred_fields(old_cred_ptr, &off) else {
         return 0;
     };
-    let Some((new_quad, new_gid, new_has_cap_setuid)) = read_cred_fields(new_cred_ptr, &off) else {
+
+    let ts_ns = unsafe { bpf_ktime_get_ns() };
+
+    if !is_valid_kernel_ptr(new_cred_ptr) {
+        emit_invalid_cred_diag(
+            &ctx,
+            &InvalidCredDiagArgs {
+                pid_tgid,
+                ts_ns,
+                old_cred_ptr,
+                new_cred_ptr,
+                old_quad,
+                new_quad: CredUidQuad::uniform(0),
+                new_gid: 0,
+                old_user_ns: 0,
+                new_user_ns: 0,
+                new_usage: 0,
+                diag_reason: DIAG_REASON_BAD_PTR,
+                read_err: 0,
+            },
+        );
         return 0;
+    }
+
+    let new_usage = match read_cred_usage(new_cred_ptr, &off) {
+        Ok(u) => u,
+        Err(rc) => {
+            emit_invalid_cred_diag(
+                &ctx,
+                &InvalidCredDiagArgs {
+                    pid_tgid,
+                    ts_ns,
+                    old_cred_ptr,
+                    new_cred_ptr,
+                    old_quad,
+                    new_quad: CredUidQuad::uniform(0),
+                    new_gid: 0,
+                    old_user_ns: 0,
+                    new_user_ns: 0,
+                    new_usage: 0,
+                    diag_reason: DIAG_REASON_READ_FAIL,
+                    read_err: rc,
+                },
+            );
+            return 0;
+        }
     };
 
+    let (new_quad, new_gid, new_has_cap_setuid) = match read_cred_fields_res(new_cred_ptr, &off) {
+        Ok(v) => v,
+        Err(rc) => {
+            emit_invalid_cred_diag(
+                &ctx,
+                &InvalidCredDiagArgs {
+                    pid_tgid,
+                    ts_ns,
+                    old_cred_ptr,
+                    new_cred_ptr,
+                    old_quad,
+                    new_quad: CredUidQuad::uniform(0),
+                    new_gid: 0,
+                    old_user_ns: 0,
+                    new_user_ns: 0,
+                    new_usage,
+                    diag_reason: DIAG_REASON_READ_FAIL,
+                    read_err: rc,
+                },
+            );
+            return 0;
+        }
+    };
+
+    let mut diag_reason = 0u32;
+    let mut read_err = 0i32;
+    let mut old_user_ns = 0u64;
+    let mut new_user_ns = 0u64;
+
+    if new_usage == 0 || new_usage > MAX_SANE_CRED_USAGE {
+        diag_reason |= DIAG_REASON_BAD_USAGE;
+    }
+    if !new_quad.is_sane_uids(new_gid) {
+        diag_reason |= DIAG_REASON_BAD_UID;
+    }
+    if off.user_ns_valid {
+        old_user_ns = unsafe {
+            bpf_probe_read_kernel::<u64>((old_cred_ptr + off.cred_user_ns) as *const u64)
+        }
+        .unwrap_or(0);
+        match unsafe {
+            bpf_probe_read_kernel::<u64>((new_cred_ptr + off.cred_user_ns) as *const u64)
+        } {
+            Ok(ns) => {
+                new_user_ns = ns;
+                if !is_valid_kernel_ptr(ns)
+                    || (!old_quad.eq_quad(&new_quad) && old_user_ns != 0 && ns != old_user_ns)
+                {
+                    diag_reason |= DIAG_REASON_BAD_USER_NS;
+                }
+            }
+            Err(rc) => {
+                diag_reason |= DIAG_REASON_READ_FAIL;
+                read_err = rc;
+            }
+        }
+    }
+
+    if diag_reason != 0 {
+        emit_invalid_cred_diag(
+            &ctx,
+            &InvalidCredDiagArgs {
+                pid_tgid,
+                ts_ns,
+                old_cred_ptr,
+                new_cred_ptr,
+                old_quad,
+                new_quad,
+                new_gid,
+                old_user_ns,
+                new_user_ns,
+                new_usage,
+                diag_reason,
+                read_err,
+            },
+        );
+        return 0;
+    }
+
     let tid = pid_tgid as u32;
-    let ts_ns = unsafe { bpf_ktime_get_ns() };
     let prev = unsafe { TID_STATE.get(&tid).copied() };
     let tid_origin = prev.is_some_and(|s| {
         s.had_root_origin != 0 && ts_ns.saturating_sub(s.drop_ts_ns) <= ROOT_ORIGIN_TTL_NS

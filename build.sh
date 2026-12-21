@@ -89,7 +89,10 @@ if [[ "$BUILD_EBPF" -eq 1 ]]; then
   echo "==> Building credguard-ebpf (bpfel-unknown-none)..."
   (
     cd "$ROOT_DIR/credguard-ebpf"
-    CARGO_TARGET_DIR="$EBPF_TARGET_DIR" cargo build --release
+    AYA_BPF_TARGET_ARCH=aarch64 \
+    RUSTFLAGS="${RUSTFLAGS:-} --cfg=bpf_target_arch=\"aarch64\"" \
+    CARGO_TARGET_DIR="$EBPF_TARGET_DIR" \
+      cargo build --release
   )
 
   cp "$EBPF_TARGET_DIR/bpfel-unknown-none/release/credguard-ebpf" \
@@ -174,6 +177,75 @@ print(
     f"    Verified BPF bytecode: 0 invalid regs, 0 user subcalls, "
     f"max stack <= {total_stack}B (probe={max_probe_stack}B + text={max_text_stack}B)"
 )
+
+# Verify kp_commit_creds & kp_calib_commit_creds read pt_regs arg0 at ARM64 offset 0
+# (not x86_64 pt_regs.di offset 112).
+bad_arg0 = []
+checked_syms = {}
+for i in range(e_shnum):
+    h = shdr(i)
+    if h[1] != 2:  # SHT_SYMTAB
+        continue
+    str_h = shdr(h[6])
+    strtab = data[str_h[4]:str_h[4] + str_h[5]]
+    for off in range(h[4], h[4] + h[5], 24):
+        st_name, _, _, st_shndx, st_value, st_size = struct.unpack_from("<IBBHQQ", data, off)
+        nm = sname(st_name, strtab)
+        if nm not in {"kp_commit_creds", "kp_calib_commit_creds"}:
+            continue
+        sec_base = shdr(st_shndx)[4] + st_value
+        ctx_regs = {1}
+        ctx_slots = set()
+        reads = []
+        for j in range(st_size // 8):
+            op, regs, ioff, _ = struct.unpack_from("<BBhi", data, sec_base + j * 8)
+            dst = regs & 0xF
+            src = (regs >> 4) & 0xF
+            # Track entry ctx (r1) across MOV64, stack spill, stack reload, and overwrites.
+            if op == 0xBF:  # MOV64_REG
+                if src in ctx_regs:
+                    ctx_regs.add(dst)
+                else:
+                    ctx_regs.discard(dst)
+            elif op == 0x7B:  # STX_MEM_DW *(u64 *)(dst + ioff) = src
+                if dst == 10:
+                    if src in ctx_regs:
+                        ctx_slots.add(ioff)
+                    else:
+                        ctx_slots.discard(ioff)
+            elif op == 0x79:  # LDX_MEM_DW dst = *(u64 *)(src + ioff)
+                if src in ctx_regs:
+                    reads.append(ioff)
+                    ctx_regs.discard(dst)
+                elif src == 10 and ioff in ctx_slots:
+                    ctx_regs.add(dst)
+                else:
+                    ctx_regs.discard(dst)
+            elif op in {0x85, 0x8D}:  # CALL clears caller-saved regs r0..r5
+                ctx_regs.difference_update({0, 1, 2, 3, 4, 5})
+            elif op in {0x05, 0x15, 0x25, 0x35, 0x45, 0x55, 0x65, 0x75, 0xA5, 0xB5, 0xC5, 0xD5,
+                        0x1D, 0x2D, 0x3D, 0x4D, 0x5D, 0x6D, 0x7D, 0xAD, 0xBD, 0xCD, 0xDD,
+                        0x16, 0x26, 0x36, 0x46, 0x56, 0x66, 0x76, 0xA6, 0xB6, 0xC6, 0xD6,
+                        0x1E, 0x2E, 0x3E, 0x4E, 0x5E, 0x6E, 0x7E, 0xAE, 0xBE, 0xCE, 0xDE,
+                        0x62, 0x63, 0x6A, 0x6B, 0x72, 0x73, 0x7A, 0x95}:
+                if op == 0x7A and dst == 10:  # ST_MEM_DW overwrites stack slot
+                    ctx_slots.discard(ioff)
+            else:
+                ctx_regs.discard(dst)
+        unique_reads = sorted(set(reads))
+        checked_syms[nm] = unique_reads
+        if 0 not in unique_reads or 112 in unique_reads:
+            bad_arg0.append((nm, unique_reads))
+
+if bad_arg0 or len(checked_syms) != 2:
+    print(
+        f"ERROR: kprobe pt_regs arch check failed (expected ARM64 regs[0] @ +0, no +112): "
+        f"checked={checked_syms} bad={bad_arg0}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+print(f"    Verified ARM64 pt_regs read offsets: {checked_syms}")
 PY
   fi
 fi

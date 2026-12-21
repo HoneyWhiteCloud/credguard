@@ -14,6 +14,13 @@ pub const AID_SYSTEM: u32 = 1_000;
 /// Android ADB shell UID (`AID_SHELL`).
 pub const AID_SHELL: u32 = 2_000;
 
+/// Maximum plausible Android multi-user UID/GID (supports up to user 99).
+/// Values above this threshold indicate corrupt or misaligned `struct cred` reads.
+pub const MAX_SANE_UID: u32 = 10_000_000;
+
+/// Maximum plausible `cred->usage` refcount at `commit_creds()` entry.
+pub const MAX_SANE_CRED_USAGE: u64 = 0x00ff_ffff;
+
 /// Start of regular Android application UIDs (`AID_APP_START`).
 pub const AID_APP_START: u32 = 10_000;
 
@@ -25,7 +32,7 @@ pub const AID_ISOLATED_END: u32 = 99_999;
 pub const CAP_SETUID_BIT: u32 = 1 << 7;
 
 /// Number of `u32` slots in the eBPF `CONFIG` array map.
-pub const CFG_LEN: usize = 13;
+pub const CFG_LEN: usize = 15;
 pub const CFG_IDX_FLAGS: u32 = 0;
 pub const CFG_IDX_UID_MIN: u32 = 1;
 pub const CFG_IDX_UID_MAX: u32 = 2;
@@ -39,6 +46,8 @@ pub const CFG_IDX_CRED_CAP_PERM_OFF: u32 = 9;
 pub const CFG_IDX_TASK_REAL_CRED_OFF: u32 = 10;
 pub const CFG_IDX_TASK_CRED_OFF: u32 = 11;
 pub const CFG_IDX_DAEMON_TGID: u32 = 12;
+pub const CFG_IDX_CRED_USAGE_OFF: u32 = 13;
+pub const CFG_IDX_CRED_USER_NS_OFF: u32 = 14;
 
 /// Runtime bitflags stored in eBPF `CONFIG[0]`.
 pub const CFG_FLAG_WATCH_SHELL: u32 = 1 << 0;
@@ -50,11 +59,20 @@ pub const CFG_FLAG_OFFSETS_VALID: u32 = 1 << 3;
 pub const CFG_FLAG_CAP_OFF_VALID: u32 = 1 << 4;
 /// Emit `EventKind::UidRestoration` records to userspace (rate-limited per TID in kernel).
 pub const CFG_FLAG_EMIT_RESTORATION: u32 = 1 << 5;
+/// `cred.user_ns` offset in `CONFIG[14]` is resolved and valid.
+pub const CFG_FLAG_USER_NS_OFF_VALID: u32 = 1 << 6;
 
 /// Bitflags describing kernel-captured credential metadata in [`Event::cred_flags`].
 pub const CRED_FLAG_FULL_QUAD_VALID: u32 = 1 << 0;
 pub const CRED_FLAG_REAL_CRED_DIFFERED: u32 = 1 << 1;
 pub const CRED_FLAG_TID_ROOT_ORIGIN: u32 = 1 << 2;
+
+/// Bitmask reasons recorded in [`CredDiag::diag_reason`] for `EventKind::InvalidCredRead`.
+pub const DIAG_REASON_BAD_PTR: u32 = 1 << 0;
+pub const DIAG_REASON_READ_FAIL: u32 = 1 << 1;
+pub const DIAG_REASON_BAD_USAGE: u32 = 1 << 2;
+pub const DIAG_REASON_BAD_USER_NS: u32 = 1 << 3;
+pub const DIAG_REASON_BAD_UID: u32 = 1 << 4;
 
 /// Full Linux UID credential 4-tuple captured atomically in kernel space.
 #[repr(C)]
@@ -83,6 +101,15 @@ impl CredUidQuad {
             && self.euid == other.euid
             && self.suid == other.suid
             && self.fsuid == other.fsuid
+    }
+
+    #[inline(always)]
+    pub const fn is_sane_uids(&self, gid: u32) -> bool {
+        self.uid <= MAX_SANE_UID
+            && self.euid <= MAX_SANE_UID
+            && self.suid <= MAX_SANE_UID
+            && self.fsuid <= MAX_SANE_UID
+            && gid <= MAX_SANE_UID
     }
 
     #[inline(always)]
@@ -377,6 +404,8 @@ pub enum EventKind {
     KtlsAttach = 6,
     /// Legitimate root thread restored `uid/euid` back to `0` after temporary privilege drop.
     UidRestoration = 7,
+    /// Diagnostic event emitted when `commit_creds()` observes a suspicious/corrupt `new_cred` pointer.
+    InvalidCredRead = 8,
     /// Tracked UID invoked `io_uring_setup`.
     SyscallIoUringSetup = 10,
     /// Tracked UID invoked `userfaultfd`.
@@ -407,6 +436,7 @@ impl EventKind {
             5 => Some(Self::PrivilegedExec),
             6 => Some(Self::KtlsAttach),
             7 => Some(Self::UidRestoration),
+            8 => Some(Self::InvalidCredRead),
             10 => Some(Self::SyscallIoUringSetup),
             11 => Some(Self::SyscallUserfaultfd),
             12 => Some(Self::SyscallBpf),
@@ -430,6 +460,7 @@ impl EventKind {
             Self::PrivilegedExec => "privileged_exec",
             Self::KtlsAttach => "ktls_attach",
             Self::UidRestoration => "uid_restoration",
+            Self::InvalidCredRead => "invalid_cred_read",
             Self::SyscallIoUringSetup => "io_uring_setup",
             Self::SyscallUserfaultfd => "userfaultfd",
             Self::SyscallBpf => "bpf",
@@ -486,9 +517,24 @@ impl EventKind {
             | Self::SelinuxWriteEnforce
             | Self::PrivilegedExec
             | Self::KtlsAttach
-            | Self::UidRestoration => None,
+            | Self::UidRestoration
+            | Self::InvalidCredRead => None,
         }
     }
+}
+
+/// Diagnostic snapshot captured when `kp_commit_creds` rejects an invalid `new_cred` read.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CredDiag {
+    pub old_cred_ptr: u64,
+    pub new_cred_ptr: u64,
+    pub old_user_ns: u64,
+    pub new_user_ns: u64,
+    pub new_usage: u64,
+    pub regs: [u64; 4],
+    pub diag_reason: u32,
+    pub read_err: i32,
 }
 
 /// Fixed-size ring buffer record shared between kernel eBPF probes and userspace.
@@ -519,10 +565,13 @@ pub struct Event {
     pub cred_flags: u32,
     /// Task `comm` truncated to 16 bytes.
     pub comm: [u8; MAX_COMM_LEN],
+    /// Diagnostic metadata populated only for [`EventKind::InvalidCredRead`].
+    pub diag: CredDiag,
 }
 
 const _: () = assert!(size_of::<CredUidQuad>() == 16);
-const _: () = assert!(size_of::<Event>() == 88);
+const _: () = assert!(size_of::<CredDiag>() == 80);
+const _: () = assert!(size_of::<Event>() == 168);
 const _: () = assert!(align_of::<Event>() == 8);
 
 #[cfg(test)]
@@ -532,8 +581,28 @@ mod tests {
     #[test]
     fn event_layout_matches_contract() {
         assert_eq!(size_of::<CredUidQuad>(), 16);
-        assert_eq!(size_of::<Event>(), 88);
+        assert_eq!(size_of::<CredDiag>(), 80);
+        assert_eq!(size_of::<Event>(), 168);
         assert_eq!(align_of::<Event>(), 8);
+    }
+
+    #[test]
+    fn cred_quad_sane_uid_bounds() {
+        let normal = CredUidQuad::uniform(10_448);
+        assert!(normal.is_sane_uids(10_448));
+        assert!(CredUidQuad::uniform(0).is_sane_uids(0));
+        assert!(CredUidQuad::uniform(1_010_234).is_sane_uids(1_010_234));
+        assert!(CredUidQuad::uniform(MAX_SANE_UID).is_sane_uids(MAX_SANE_UID));
+
+        let sample1 = CredUidQuad {
+            uid: 16_842_753,
+            euid: 0,
+            suid: 16_842_752,
+            fsuid: 0,
+        };
+        assert!(!sample1.is_sane_uids(0));
+        assert!(!normal.is_sane_uids(u32::MAX));
+        assert!(!CredUidQuad::uniform(u32::MAX).is_sane_uids(0));
     }
 
     #[test]
@@ -802,6 +871,7 @@ mod tests {
             EventKind::PrivilegedExec,
             EventKind::KtlsAttach,
             EventKind::UidRestoration,
+            EventKind::InvalidCredRead,
             EventKind::SyscallIoUringSetup,
             EventKind::SyscallUserfaultfd,
             EventKind::SyscallBpf,
@@ -823,6 +893,8 @@ mod tests {
         assert!(!EventKind::KtlsAttach.bypass_rate_limit());
         assert!(!EventKind::UidRestoration.is_critical());
         assert!(!EventKind::UidRestoration.bypass_rate_limit());
+        assert!(!EventKind::InvalidCredRead.is_critical());
+        assert!(!EventKind::InvalidCredRead.bypass_rate_limit());
         assert!(!EventKind::SyscallSplice.is_critical());
         assert!(!EventKind::SyscallSplice.bypass_rate_limit());
     }

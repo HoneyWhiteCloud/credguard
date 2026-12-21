@@ -24,13 +24,15 @@ use aya::{
     Ebpf,
 };
 use credguard_common::{
-    CredUidQuad, Event, EventKind, CFG_FLAG_CAP_OFF_VALID, CFG_FLAG_EMIT_RESTORATION,
-    CFG_FLAG_OFFSETS_VALID, CFG_FLAG_WATCH_ISOLATED, CFG_FLAG_WATCH_SHELL, CFG_FLAG_WATCH_SYSTEM,
-    CFG_IDX_CRED_CAP_PERM_OFF, CFG_IDX_CRED_EUID_OFF, CFG_IDX_CRED_FSUID_OFF, CFG_IDX_CRED_GID_OFF,
-    CFG_IDX_CRED_SUID_OFF, CFG_IDX_CRED_UID_OFF, CFG_IDX_DAEMON_TGID, CFG_IDX_FLAGS,
+    CredDiag, CredUidQuad, Event, EventKind, CFG_FLAG_CAP_OFF_VALID, CFG_FLAG_EMIT_RESTORATION,
+    CFG_FLAG_OFFSETS_VALID, CFG_FLAG_USER_NS_OFF_VALID, CFG_FLAG_WATCH_ISOLATED,
+    CFG_FLAG_WATCH_SHELL, CFG_FLAG_WATCH_SYSTEM, CFG_IDX_CRED_CAP_PERM_OFF, CFG_IDX_CRED_EUID_OFF,
+    CFG_IDX_CRED_FSUID_OFF, CFG_IDX_CRED_GID_OFF, CFG_IDX_CRED_SUID_OFF, CFG_IDX_CRED_UID_OFF,
+    CFG_IDX_CRED_USAGE_OFF, CFG_IDX_CRED_USER_NS_OFF, CFG_IDX_DAEMON_TGID, CFG_IDX_FLAGS,
     CFG_IDX_TARGET_UID_MAX, CFG_IDX_TASK_CRED_OFF, CFG_IDX_TASK_REAL_CRED_OFF, CFG_IDX_UID_MAX,
     CFG_IDX_UID_MIN, CRED_FLAG_FULL_QUAD_VALID, CRED_FLAG_REAL_CRED_DIFFERED,
-    CRED_FLAG_TID_ROOT_ORIGIN, MAX_COMM_LEN,
+    CRED_FLAG_TID_ROOT_ORIGIN, DIAG_REASON_BAD_PTR, DIAG_REASON_BAD_UID, DIAG_REASON_BAD_USAGE,
+    DIAG_REASON_BAD_USER_NS, DIAG_REASON_READ_FAIL, MAX_COMM_LEN,
 };
 use log::{error, info, warn};
 use serde::Serialize;
@@ -134,6 +136,54 @@ impl From<CredUidQuad> for CredQuadRecord {
     }
 }
 
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct CredDiagRecord {
+    reasons: Vec<&'static str>,
+    old_cred_ptr: String,
+    new_cred_ptr: String,
+    old_user_ns: String,
+    new_user_ns: String,
+    new_usage: u64,
+    regs: [String; 4],
+    read_err: i32,
+}
+
+impl CredDiagRecord {
+    fn from_diag(d: &CredDiag) -> Self {
+        let mut reasons = Vec::new();
+        if (d.diag_reason & DIAG_REASON_BAD_PTR) != 0 {
+            reasons.push("bad_ptr");
+        }
+        if (d.diag_reason & DIAG_REASON_READ_FAIL) != 0 {
+            reasons.push("read_fail");
+        }
+        if (d.diag_reason & DIAG_REASON_BAD_USAGE) != 0 {
+            reasons.push("bad_usage");
+        }
+        if (d.diag_reason & DIAG_REASON_BAD_USER_NS) != 0 {
+            reasons.push("bad_user_ns");
+        }
+        if (d.diag_reason & DIAG_REASON_BAD_UID) != 0 {
+            reasons.push("bad_uid");
+        }
+        Self {
+            reasons,
+            old_cred_ptr: format!("0x{:016x}", d.old_cred_ptr),
+            new_cred_ptr: format!("0x{:016x}", d.new_cred_ptr),
+            old_user_ns: format!("0x{:016x}", d.old_user_ns),
+            new_user_ns: format!("0x{:016x}", d.new_user_ns),
+            new_usage: d.new_usage,
+            regs: [
+                format!("0x{:016x}", d.regs[0]),
+                format!("0x{:016x}", d.regs[1]),
+                format!("0x{:016x}", d.regs[2]),
+                format!("0x{:016x}", d.regs[3]),
+            ],
+            read_err: d.read_err,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct LogRecord {
     unix_ts_ms: u64,
@@ -176,6 +226,8 @@ struct LogRecord {
     selinux_enforce: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     integrity: Option<IntegrityViolation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diag: Option<CredDiagRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     proc: Option<ProcSnapshot>,
 }
@@ -502,6 +554,9 @@ fn configure_bpf_flags(
         if off.cred_cap_permitted.is_some() {
             flags |= CFG_FLAG_CAP_OFF_VALID;
         }
+        if off.cred_user_ns.is_some() {
+            flags |= CFG_FLAG_USER_NS_OFF_VALID;
+        }
     }
 
     let mut cfg_map: Array<_, u32> = Array::try_from(
@@ -554,6 +609,12 @@ fn configure_bpf_flags(
         cfg_map
             .set(CFG_IDX_TASK_CRED_OFF, &off.task_cred, 0)
             .context("failed to write CONFIG[task_cred_off]")?;
+        cfg_map
+            .set(CFG_IDX_CRED_USAGE_OFF, &off.cred_usage, 0)
+            .context("failed to write CONFIG[cred_usage_off]")?;
+        cfg_map
+            .set(CFG_IDX_CRED_USER_NS_OFF, &off.cred_user_ns.unwrap_or(0), 0)
+            .context("failed to write CONFIG[cred_user_ns_off]")?;
     }
     Ok(())
 }
@@ -647,14 +708,17 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
         EventKind::UidEscalation
             | EventKind::CommitCreds
             | EventKind::UidRestoration
+            | EventKind::InvalidCredRead
             | EventKind::ModuleLoad
             | EventKind::SelinuxWriteEnforce
             | EventKind::PrivilegedExec
             | EventKind::KtlsAttach
     );
     let include_fds = kind == EventKind::ModuleLoad;
-    let include_selinux =
-        kind.is_critical() || kind == EventKind::UidRestoration || ctx.config.enhanced_mode;
+    let include_selinux = kind.is_critical()
+        || kind == EventKind::UidRestoration
+        || kind == EventKind::InvalidCredRead
+        || ctx.config.enhanced_mode;
     let snapshot = ProcSnapshot::capture_with(
         event.pid,
         event.tid,
@@ -668,6 +732,56 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
     }
 
     if ctx.config.is_art_startup_noise(kind, &snapshot) {
+        return;
+    }
+
+    if kind == EventKind::InvalidCredRead {
+        let diag_rec = CredDiagRecord::from_diag(&event.diag);
+        warn!(
+            "DIAG [invalid_cred_read] reasons={:?} pid={} tid={} comm={} exe={:?} old_cred_ptr={} new_cred_ptr={} new_usage={} old_user_ns={} new_user_ns={} regs={:?} read_err={}",
+            diag_rec.reasons,
+            event.pid,
+            event.tid,
+            comm,
+            snapshot.exe,
+            diag_rec.old_cred_ptr,
+            diag_rec.new_cred_ptr,
+            diag_rec.new_usage,
+            diag_rec.old_user_ns,
+            diag_rec.new_user_ns,
+            diag_rec.regs,
+            diag_rec.read_err
+        );
+        let has_full_quad = (event.cred_flags & CRED_FLAG_FULL_QUAD_VALID) != 0;
+        let record = LogRecord {
+            unix_ts_ms: unix_ts_ms(),
+            ktime_ns: Some(event.ts_ns),
+            severity: "warn",
+            event: kind.as_str(),
+            reason: None,
+            pid: Some(event.pid),
+            tid: Some(event.tid),
+            old_uid: Some(event.old_uid),
+            new_uid: Some(event.new_uid),
+            old_cred: has_full_quad.then(|| event.old_cred.into()),
+            new_cred: has_full_quad.then(|| event.new_cred.into()),
+            real_cred_uid: has_full_quad.then_some(event.real_cred_uid),
+            cred_overridden: None,
+            tid_root_origin: None,
+            gid: Some(event.gid),
+            comm: Some(comm),
+            suppressed: false,
+            allow_source: None,
+            matched_rule: None,
+            suppressed_repeats: (skipped > 0).then_some(skipped),
+            selinux_enforce: None,
+            integrity: None,
+            diag: Some(diag_rec),
+            proc: Some(snapshot),
+        };
+        if let Err(err) = ctx.logger.write_record(&record) {
+            error!("Failed to write diagnostic event record: {err}");
+        }
         return;
     }
 
@@ -843,6 +957,7 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
         suppressed_repeats: (skipped > 0).then_some(skipped),
         selinux_enforce,
         integrity: None,
+        diag: None,
         proc: Some(snapshot),
     };
 
@@ -1029,6 +1144,7 @@ fn log_selinux_transition(
         suppressed_repeats: None,
         selinux_enforce: None,
         integrity: None,
+        diag: None,
         proc: None,
     };
     if let Err(err) = logger.write_record(&record) {
@@ -1101,6 +1217,7 @@ fn log_integrity_violation(
         suppressed_repeats: None,
         selinux_enforce: None,
         integrity: Some(violation),
+        diag: None,
         proc: None,
     };
     if let Err(err) = logger.write_record(&record) {
@@ -1339,11 +1456,13 @@ fn print_env_report() {
     );
     match KernelOffsets::from_btf_path(Path::new(VMLINUX_BTF_PATH)) {
         Ok(off) => println!(
-            "btf_offsets: ok (cred.uid=+{}, cred.suid=+{}, cred.euid=+{}, cred.fsuid=+{}, task.real_cred=+{}, task.cred=+{})",
+            "btf_offsets: ok (cred.usage=+{0}, cred.uid=+{1}, cred.suid=+{2}, cred.euid=+{3}, cred.fsuid=+{4}, cred.user_ns={5:?}, task.real_cred=+{6}, task.cred=+{7})",
+            off.cred_usage,
             off.cred_uid,
             off.cred_suid,
             off.cred_euid,
             off.cred_fsuid,
+            off.cred_user_ns,
             off.task_real_cred,
             off.task_cred
         ),
@@ -1424,5 +1543,49 @@ mod tests {
             ),
             "unexpected Neuro-Channel badge: {RELEASE_CHANNEL_BADGE}"
         );
+    }
+
+    #[test]
+    fn cred_diag_record_decodes_reasons_and_hex_ptrs() {
+        let diag = CredDiag {
+            old_cred_ptr: 0xffff_0001_2345_6780,
+            new_cred_ptr: 0xffff_0001_2345_6800,
+            old_user_ns: 0xffff_8000_0000_1000,
+            new_user_ns: 0x0000_0000_0000_0001,
+            new_usage: 0x100_0000,
+            regs: [1, 2, 3, 4],
+            diag_reason: DIAG_REASON_BAD_PTR
+                | DIAG_REASON_READ_FAIL
+                | DIAG_REASON_BAD_USAGE
+                | DIAG_REASON_BAD_USER_NS
+                | DIAG_REASON_BAD_UID,
+            read_err: -14,
+        };
+        let rec = CredDiagRecord::from_diag(&diag);
+        assert_eq!(
+            rec.reasons,
+            vec![
+                "bad_ptr",
+                "read_fail",
+                "bad_usage",
+                "bad_user_ns",
+                "bad_uid"
+            ]
+        );
+        assert_eq!(rec.old_cred_ptr, "0xffff000123456780");
+        assert_eq!(rec.new_cred_ptr, "0xffff000123456800");
+        assert_eq!(rec.old_user_ns, "0xffff800000001000");
+        assert_eq!(rec.new_user_ns, "0x0000000000000001");
+        assert_eq!(rec.new_usage, 0x100_0000);
+        assert_eq!(
+            rec.regs,
+            [
+                "0x0000000000000001".to_string(),
+                "0x0000000000000002".to_string(),
+                "0x0000000000000003".to_string(),
+                "0x0000000000000004".to_string(),
+            ]
+        );
+        assert_eq!(rec.read_err, -14);
     }
 }

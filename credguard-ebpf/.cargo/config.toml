@@ -3,6 +3,7 @@ target = "bpfel-unknown-none"
 
 [target.bpfel-unknown-none]
 linker = "bpf-linker"
+rustflags = ['--cfg=bpf_target_arch="aarch64"']
 
 [unstable]
 build-std = ["core"]

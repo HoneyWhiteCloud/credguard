@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 人機互動改版（redesign/android）新增文案，與 strings.xml 分離維護。 -->
+<resources>
+    <string name="rd_action_retry">重試</string>
+    <string name="rd_action_copy_details">複製詳情</string>
+    <string name="rd_action_recheck">重新偵測</string>
+    <string name="rd_action_clear_filters">清除篩選</string>
+    <string name="rd_action_export_first">先匯出</string>
+    <string name="rd_action_discard_exit">放棄並離開</string>
+    <string name="rd_action_keep_editing">繼續編輯</string>
+    <string name="rd_action_prune">確認刪除</string>
+    <string name="rd_action_rebuild">重建基線</string>
+    <string name="rd_action_rebuild_anyway">仍然重建</string>
+    <string name="rd_action_allow_app">放行 %1$s</string>
+    <string name="rd_action_save_and_test">先儲存再測試</string>
+    <string name="rd_action_test_saved">用已儲存設定測試</string>
+    <string name="rd_action_view_all_events">檢視全部 %1$d 筆</string>
+    <string name="rd_a11y_open_event">檢視此告警</string>
+
+    <string name="rd_unsaved_count">%1$d 項設定未儲存</string>
+    <string name="rd_unsaved_restart_hint">儲存將重新啟動守護程序（約 1 秒監控空窗）</string>
+
+    <string name="rd_root_waiting_title">正在等待 Root 授權…</string>
+    <string name="rd_root_waiting_body">請在 Root 管理器彈窗中點選「允許」，最長等待 30 秒。</string>
+    <string name="rd_root_timeout_title">Root 授權逾時</string>
+    <string name="rd_root_timeout_body">Root 管理器未及時回應。請開啟管理器為 CredGuard 授權後重新偵測。</string>
+    <string name="rd_root_unavailable_title">找不到 su</string>
+    <string name="rd_root_unavailable_body">裝置上沒有可用的 su，請確認 Magisk / KernelSU / APatch 已正確安裝。</string>
+    <string name="rd_root_denied_body">Root 授權遭拒。請在 Root 管理器中允許 CredGuard 後重新偵測。</string>
+
+    <string name="rd_err_timeout">Root 指令逾時，Root 管理器可能仍在等待你的授權。</string>
+    <string name="rd_err_root">未取得 Root 權限或 su 無法使用。</string>
+    <string name="rd_err_uid_range">uid_min（%1$d）不能大於 uid_max（%2$d）</string>
+    <string name="rd_err_path_absolute">路徑必須為絕對路徑：%1$s</string>
+    <string name="rd_err_path_must_be_absolute">必須以 / 開頭</string>
+    <string name="rd_err_duplicate">已在清單中</string>
+    <string name="rd_err_number">請輸入數字</string>
+    <string name="rd_err_range">允許範圍 %1$d–%2$d</string>
+    <string name="rd_hint_range">範圍 %1$d–%2$d</string>
+    <string name="rd_err_fields_invalid">請先修正無效輸入：%1$s</string>
+
+    <string name="rd_msg_event_not_found">該事件已不在目前載入的緩衝區中。</string>
+    <string name="rd_msg_draft_restored">已還原上次未儲存的 %1$d 項設定變更</string>
+    <string name="rd_msg_preset_applied">已套用「%1$s」，修改了 %2$d 項</string>
+    <string name="rd_msg_removed">已移除 %1$s</string>
+    <string name="rd_msg_language_synced">後端通知語言已同步（守護程序已重新載入）</string>
+    <string name="rd_msg_language_sync_failed">同步後端通知語言失敗：%1$s</string>
+    <string name="rd_msg_copy_too_large">內容過大，無法放入剪貼簿，請改用匯出。</string>
+    <string name="rd_test_ok_app">✅ 測試告警已透過 CredGuard App 通道送達</string>
+    <string name="rd_test_ok_shell">⚠️ App 未回應，已透過 Shell 降級送達。建議一鍵最佳化喚醒。</string>
+
+    <string name="rd_logs_empty_none">✅ 目前沒有任何事件記錄，一切正常。</string>
+    <string name="rd_logs_empty_filtered">共有 %1$d 筆事件被目前篩選條件隱藏。</string>
+
+    <string name="rd_dialog_clear_events_body">將永久刪除 %1$d 筆事件記錄（含 %2$d 筆高危告警）。目前篩選條件不影響清空範圍，此操作無法復原。</string>
+    <string name="rd_dialog_reset_baseline_title">重建完整性基線？</string>
+    <string name="rd_dialog_reset_baseline_body">將以監控檔案的目前內容作為新的可信基線。僅建議在剛完成合法的系統 / OTA 更新後執行；若檔案已遭竄改，重建會掩蓋竄改證據。</string>
+    <string name="rd_dialog_reset_baseline_tampered">以下 %1$d 個檔案存在未處理的竄改告警：</string>
+    <string name="rd_dialog_prune_title">刪除已放行歷史？</string>
+    <string name="rd_dialog_prune_body">將從 events.jsonl 中永久刪除約 %1$d 筆已放行 / 現屬白名單的記錄，未放行的高危告警會保留。</string>
+    <string name="rd_dialog_allow_title">放行此 App 的提權行為？</string>
+    <string name="rd_dialog_allow_body">該 App 在已載入事件中共提權 %1$d 次。放行後，它的提權行為將不再告警。</string>
+    <string name="rd_dialog_allow_warning_title">只放行你授予過 Root 的 App</string>
+    <string name="rd_dialog_allow_warning_body">如果你沒有給它授權 Root，這次提權可能是漏洞利用，請先排查。放行會立即寫入設定並重新啟動守護程序。</string>
+    <string name="rd_dialog_leave_title">有 %1$d 項設定未儲存</string>
+    <string name="rd_dialog_leave_body">現在離開將捨棄這些設定變更。</string>
+    <string name="rd_dialog_test_title">存在未儲存的變更</string>
+    <string name="rd_dialog_test_body">你有 %1$d 項未儲存的變更。要先儲存（將重新啟動守護程序），還是用目前已儲存的設定測試？</string>
+</resources>

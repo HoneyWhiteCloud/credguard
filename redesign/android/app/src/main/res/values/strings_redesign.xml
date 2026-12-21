@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Strings introduced by the HCI redesign (redesign/android). Kept separate from strings.xml. -->
+<resources>
+    <string name="rd_action_retry">Retry</string>
+    <string name="rd_action_copy_details">Copy details</string>
+    <string name="rd_action_recheck">Check again</string>
+    <string name="rd_action_clear_filters">Clear filters</string>
+    <string name="rd_action_export_first">Export first</string>
+    <string name="rd_action_discard_exit">Discard &amp; exit</string>
+    <string name="rd_action_keep_editing">Keep editing</string>
+    <string name="rd_action_prune">Delete records</string>
+    <string name="rd_action_rebuild">Rebuild baseline</string>
+    <string name="rd_action_rebuild_anyway">Rebuild anyway</string>
+    <string name="rd_action_allow_app">Allow %1$s</string>
+    <string name="rd_action_save_and_test">Save, then test</string>
+    <string name="rd_action_test_saved">Test saved config</string>
+    <string name="rd_action_view_all_events">View all %1$d events</string>
+    <string name="rd_a11y_open_event">Open this alert</string>
+
+    <string name="rd_unsaved_count">%1$d unsaved change(s)</string>
+    <string name="rd_unsaved_restart_hint">Saving restarts the daemon (≈1 s monitoring gap)</string>
+
+    <string name="rd_root_waiting_title">Waiting for root permission…</string>
+    <string name="rd_root_waiting_body">Tap \"Allow\" in your root manager\'s prompt. CredGuard waits up to 30 seconds.</string>
+    <string name="rd_root_timeout_title">Root request timed out</string>
+    <string name="rd_root_timeout_body">The root manager did not answer in time. Open it, grant CredGuard, then check again.</string>
+    <string name="rd_root_unavailable_title">su not found</string>
+    <string name="rd_root_unavailable_body">No su binary was found. Make sure Magisk / KernelSU / APatch is installed and working.</string>
+    <string name="rd_root_denied_body">Root was denied. Grant CredGuard in your root manager, then check again.</string>
+
+    <string name="rd_err_timeout">Root command timed out. The root manager may still be waiting for your approval.</string>
+    <string name="rd_err_root">Root is not available or was denied.</string>
+    <string name="rd_err_uid_range">uid_min (%1$d) must not be greater than uid_max (%2$d)</string>
+    <string name="rd_err_path_absolute">Path must be absolute: %1$s</string>
+    <string name="rd_err_path_must_be_absolute">Must start with /</string>
+    <string name="rd_err_duplicate">Already in the list</string>
+    <string name="rd_err_number">Enter a number</string>
+    <string name="rd_err_range">Allowed range %1$d–%2$d</string>
+    <string name="rd_hint_range">Range %1$d–%2$d</string>
+    <string name="rd_err_fields_invalid">Fix invalid input first: %1$s</string>
+
+    <string name="rd_msg_event_not_found">That event is no longer in the loaded buffer.</string>
+    <string name="rd_msg_draft_restored">Restored %1$d unsaved change(s) from your last session</string>
+    <string name="rd_msg_preset_applied">Applied \"%1$s\" (%2$d setting(s) changed)</string>
+    <string name="rd_msg_removed">Removed %1$s</string>
+    <string name="rd_msg_language_synced">Notification language synced to the daemon (daemon reloaded)</string>
+    <string name="rd_msg_language_sync_failed">Could not sync notification language: %1$s</string>
+    <string name="rd_msg_copy_too_large">Too much text for the clipboard. Use export instead.</string>
+    <string name="rd_test_ok_app">Test alert delivered through the CredGuard app channel</string>
+    <string name="rd_test_ok_shell">The app did not respond; the alert was delivered via the shell fallback. Optimizing wake-up is recommended.</string>
+
+    <string name="rd_logs_empty_none">No events recorded yet. Everything looks quiet.</string>
+    <string name="rd_logs_empty_filtered">%1$d event(s) are hidden by the current filters.</string>
+
+    <string name="rd_dialog_clear_events_body">This permanently deletes %1$d event record(s), including %2$d critical alert(s). Active filters do not limit what is deleted. This cannot be undone.</string>
+    <string name="rd_dialog_reset_baseline_title">Rebuild the integrity baseline?</string>
+    <string name="rd_dialog_reset_baseline_body">The current content of every monitored file becomes the new trusted baseline. Only do this right after a legitimate system / OTA update. If a file was tampered with, rebuilding hides the evidence.</string>
+    <string name="rd_dialog_reset_baseline_tampered">%1$d file(s) currently have unresolved tamper alerts:</string>
+    <string name="rd_dialog_prune_title">Delete allowed history?</string>
+    <string name="rd_dialog_prune_body">About %1$d allowed / allowlisted record(s) will be permanently removed from events.jsonl. Unallowed critical alerts are kept.</string>
+    <string name="rd_dialog_allow_title">Allow privilege escalation?</string>
+    <string name="rd_dialog_allow_body">This app escalated privileges %1$d time(s) in the loaded events. After allowing, its escalations are no longer alerted.</string>
+    <string name="rd_dialog_allow_warning_title">Only allow apps you granted root to</string>
+    <string name="rd_dialog_allow_warning_body">If you did not grant this app root, the escalation may be an exploit. Investigate before allowing. The change is saved immediately and the daemon restarts.</string>
+    <string name="rd_dialog_leave_title">%1$d unsaved change(s)</string>
+    <string name="rd_dialog_leave_body">Leaving now discards these configuration changes.</string>
+    <string name="rd_dialog_test_title">Unsaved changes</string>
+    <string name="rd_dialog_test_body">You have %1$d unsaved change(s). Save them first (restarts the daemon), or test with the currently saved configuration?</string>
+</resources>

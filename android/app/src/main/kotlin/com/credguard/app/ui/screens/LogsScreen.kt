@@ -2,6 +2,9 @@
 
 package com.credguard.app.ui.screens
 
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.credguard.app.ui.theme.CredGuardTheme
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -26,8 +29,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -59,9 +62,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,6 +91,7 @@ import com.credguard.app.ui.theme.TabularTextStyle
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 private data class AppEventGroup(
     val uid: Int,
@@ -98,16 +104,20 @@ private data class AppEventGroup(
 @Composable
 fun LogsScreen(
     state: CredGuardUiState,
+    listState: LazyListState,
     onSelectLogSource: (LogSourceTab) -> Unit,
     onSetFilter: (EventFilter) -> Unit,
     onToggleHideSuppressed: (Boolean) -> Unit,
     onSearchChange: (String) -> Unit,
+    onClearFilters: () -> Unit,
     onRefresh: () -> Unit,
     onOpenExportSheet: () -> Unit,
     onOpenSettings: () -> Unit,
     onRequestClearEvents: () -> Unit,
     onCopyText: (String, String) -> Unit,
     onAllowUidNow: (Int) -> Unit,
+    onShowAllForApp: (Int, String?) -> Unit,
+    onFocusHandled: (Boolean) -> Unit,
 ) {
     val q = state.searchQuery.trim().lowercase(Locale.getDefault())
     val filteredEvents = remember(state.events, state.resolvedApps, state.eventFilter, state.hideSuppressed, q) {
@@ -146,8 +156,37 @@ fun LogsScreen(
             )
     }
 
-    var expandedKey by remember { mutableStateOf<String?>(null) }
-    var expandedAppUid by remember { mutableStateOf<Int?>(null) }
+    // Keys are position-independent (event_id or content hash), so a refresh that prepends new
+    // events keeps the right card expanded instead of shifting state to a neighbour.
+    var expandedKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var expandedAppUid by rememberSaveable { mutableStateOf<Int?>(null) }
+    var highlightKey by remember { mutableStateOf<String?>(null) }
+
+    val bufferCapReached = state.logSource != LogSourceTab.DAEMON &&
+        state.events.size >= state.appPrefs.eventBufferSize
+    // Items rendered before the first event row: top spacer, toolbar card, optional cap banner.
+    val headerCount = 2 + if (bufferCapReached) 1 else 0
+
+    // Scroll to + expand + briefly highlight the event requested by a notification / Overview.
+    val focusKey = state.focusEventKey
+    LaunchedEffect(focusKey, filteredEvents, state.refreshingLogs, state.logSource) {
+        if (focusKey == null || state.logSource != LogSourceTab.EVENTS) return@LaunchedEffect
+        val idx = filteredEvents.indexOfFirst { it.key == focusKey }
+        if (idx >= 0) {
+            expandedKey = focusKey
+            highlightKey = focusKey
+            listState.animateScrollToItem(headerCount + idx)
+            onFocusHandled(true)
+        } else if (!state.refreshingLogs) {
+            onFocusHandled(false)
+        }
+    }
+    LaunchedEffect(highlightKey) {
+        if (highlightKey != null) {
+            delay(1_800)
+            highlightKey = null
+        }
+    }
 
     PullToRefreshBox(
         isRefreshing = state.refreshingLogs,
@@ -155,14 +194,15 @@ fun LogsScreen(
         modifier = Modifier.fillMaxSize(),
     ) {
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            item { Spacer(modifier = Modifier.height(4.dp)) }
+            item(key = "top_spacer") { Spacer(modifier = Modifier.height(4.dp)) }
 
-            item {
+            item(key = "toolbar") {
                 ElevatedCard(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(18.dp),
@@ -252,6 +292,7 @@ fun LogsScreen(
                                     }
                                     FilterChip(
                                         selected = state.hideSuppressed,
+                                        enabled = state.eventFilter != EventFilter.SUPPRESSED,
                                         onClick = { onToggleHideSuppressed(!state.hideSuppressed) },
                                         label = { Text(stringResource(R.string.filter_hide_suppressed)) },
                                     )
@@ -282,8 +323,6 @@ fun LogsScreen(
                 }
             }
 
-            val bufferCapReached = state.logSource != LogSourceTab.DAEMON &&
-                state.events.size >= state.appPrefs.eventBufferSize
             if (bufferCapReached) {
                 item(key = "buffer_cap_banner") {
                     val bannerShape = RoundedCornerShape(14.dp)
@@ -362,17 +401,31 @@ fun LogsScreen(
                 }
 
                 filteredEvents.isEmpty() -> {
-                    item {
+                    item(key = "empty") {
                         ElevatedCard(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(18.dp),
                         ) {
-                            Text(
-                                text = stringResource(R.string.logs_empty),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(18.dp),
-                            )
+                            Column(modifier = Modifier.padding(18.dp)) {
+                                if (state.events.isEmpty()) {
+                                    Text(
+                                        text = stringResource(R.string.rd_logs_empty_none),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                } else {
+                                    // Distinguish "nothing happened" from "filters hide everything".
+                                    Text(
+                                        text = stringResource(R.string.rd_logs_empty_filtered, state.events.size),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    FilledTonalButton(onClick = onClearFilters) {
+                                        Text(stringResource(R.string.rd_action_clear_filters))
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -389,26 +442,27 @@ fun LogsScreen(
                                 expandedAppUid = if (expandedAppUid == group.uid) null else group.uid
                             },
                             onAllowUidNow = onAllowUidNow,
+                            onShowAll = { onShowAllForApp(group.uid, group.info?.packageName) },
                             modifier = Modifier.animateItem(),
                         )
                     }
                 }
 
                 else -> {
-                    itemsIndexed(
+                    items(
                         items = filteredEvents,
-                        key = { idx, ev -> "${ev.unixTsMs}:${ev.pid ?: 0}:${ev.event}:$idx" },
-                    ) { idx, ev ->
-                        val itemKey = "${ev.unixTsMs}:${ev.pid ?: 0}:${ev.event}:$idx"
+                        key = { ev -> ev.key },
+                    ) { ev ->
                         val appInfo = ev.oldUid?.let { state.resolvedApps[it] ?: AppInfoResolver.getCachedInfo(it) }
                         val appIcon = ev.oldUid?.let { AppInfoResolver.getIcon(it) }
                         EventCard(
                             ev = ev,
                             appInfo = appInfo,
                             appIcon = appIcon,
-                            expanded = expandedKey == itemKey,
+                            expanded = expandedKey == ev.key,
+                            highlighted = highlightKey == ev.key,
                             onToggleExpand = {
-                                expandedKey = if (expandedKey == itemKey) null else itemKey
+                                expandedKey = if (expandedKey == ev.key) null else ev.key
                             },
                             onCopyJson = { onCopyText("CredGuard Event JSON", ev.rawJson) },
                             onAllowUidNow = onAllowUidNow,
@@ -418,7 +472,7 @@ fun LogsScreen(
                 }
             }
 
-            item { Spacer(modifier = Modifier.height(20.dp)) }
+            item(key = "bottom_spacer") { Spacer(modifier = Modifier.height(20.dp)) }
         }
     }
 }
@@ -429,6 +483,7 @@ private fun AppGroupCard(
     expanded: Boolean,
     onToggleExpand: () -> Unit,
     onAllowUidNow: (Int) -> Unit,
+    onShowAll: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val icon = if (group.uid >= 0) AppInfoResolver.getIcon(group.uid) else null
@@ -598,17 +653,12 @@ private fun AppGroupCard(
                     }
 
                     if (group.events.size > 25) {
-                        Text(
-                            text = stringResource(R.string.timeline_truncated, group.events.size),
-                            style = MaterialTheme.typography.labelSmall.merge(TabularTextStyle),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 6.dp),
-                        )
+                        TextButton(onClick = onShowAll, modifier = Modifier.padding(top = 2.dp)) {
+                            Text(stringResource(R.string.rd_action_view_all_events, group.events.size))
+                        }
                     }
 
-                    val canQuickAllow = group.uid > 0 && group.events.any {
-                        !it.suppressed && (it.event == "uid_escalation" || it.event == "commit_creds_escalation")
-                    }
+                    val canQuickAllow = group.uid > 0 && group.events.any { !it.suppressed && it.isEscalation }
                     if (canQuickAllow) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -631,17 +681,18 @@ private fun EventCard(
     appInfo: ResolvedAppInfo?,
     appIcon: androidx.compose.ui.graphics.ImageBitmap?,
     expanded: Boolean,
+    highlighted: Boolean,
     onToggleExpand: () -> Unit,
     onCopyJson: () -> Unit,
     onAllowUidNow: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val isCritical = ev.severity == "critical"
-    val isEscalation = ev.event == "uid_escalation" || ev.event == "commit_creds_escalation"
-    val containerColor = if (isCritical) {
-        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerLow
+    val isEscalation = ev.isEscalation
+    val containerColor = when {
+        highlighted -> MaterialTheme.colorScheme.primaryContainer
+        isCritical -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+        else -> MaterialTheme.colorScheme.surfaceContainerLow
     }
     val chevronRot by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
@@ -832,3 +883,65 @@ private fun formatDateTime(tsMs: Long): String = runCatching {
 private fun formatShortTime(tsMs: Long): String = runCatching {
     SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(tsMs))
 }.getOrDefault(tsMs.toString())
+
+// -------------------------------------------------------------------------------------------
+// Previews
+// -------------------------------------------------------------------------------------------
+
+@Preview(showBackground = true, name = "Logs Screen Light")
+@Composable
+fun LogsScreenPreview() {
+    val sampleState = CredGuardUiState(
+        showSplash = false,
+        events = listOf(
+            EventRecord(
+                unixTsMs = System.currentTimeMillis() - 120000,
+                severity = "critical",
+                event = "uid_escalation",
+                comm = "su",
+                rawJson = "{}",
+                reason = "尝试提升至 root 权限",
+                newUid = 0,
+            ),
+            EventRecord(
+                unixTsMs = System.currentTimeMillis() - 600000,
+                severity = "info",
+                event = "ptrace",
+                comm = "system_server",
+                rawJson = "{}",
+                reason = "进程检测与调试",
+            ),
+        ),
+        resolvedApps = mapOf(
+            10182 to ResolvedAppInfo(
+                uid = 10182,
+                label = "Termux",
+                packageName = "com.termux",
+                isSystem = false,
+            ),
+        ),
+    )
+
+    CredGuardTheme(dynamicColor = false) {
+        Surface {
+            LogsScreen(
+                state = sampleState,
+                listState = rememberLazyListState(),
+                onSelectLogSource = {},
+                onSetFilter = {},
+                onToggleHideSuppressed = {},
+                onSearchChange = {},
+                onClearFilters = {},
+                onRefresh = {},
+                onOpenExportSheet = {},
+                onOpenSettings = {},
+                onRequestClearEvents = {},
+                onCopyText = { _, _ -> },
+                onAllowUidNow = {},
+                onShowAllForApp = { _, _ -> },
+                onFocusHandled = {},
+            )
+        }
+    }
+}
+

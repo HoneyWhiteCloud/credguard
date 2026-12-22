@@ -2,6 +2,8 @@
 
 package com.credguard.app.ui.screens
 
+import androidx.compose.ui.tooling.preview.Preview
+import com.credguard.app.ui.theme.CredGuardTheme
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -126,7 +128,7 @@ fun ProjectAboutScreen(
                 ),
             )
         },
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        snackbarHost = { com.credguard.app.ui.components.CredGuardSnackbarHost(hostState = snackbarHostState) },
     ) { innerPadding ->
         LazyColumn(
             modifier = Modifier
@@ -589,3 +591,22 @@ private fun openInExternalBrowser(context: Context, url: String): Boolean {
         true
     }.getOrDefault(false)
 }
+
+// -------------------------------------------------------------------------------------------
+// Previews
+// -------------------------------------------------------------------------------------------
+
+@Preview(showBackground = true, name = "Project About Screen Light")
+@Composable
+fun ProjectAboutScreenPreview() {
+    CredGuardTheme(dynamicColor = false) {
+        ProjectAboutScreen(
+            state = CredGuardUiState(showSplash = false),
+            snackbarHostState = SnackbarHostState(),
+            onBack = {},
+            onCopyText = { _, _ -> },
+            onShowMessage = {},
+        )
+    }
+}
+

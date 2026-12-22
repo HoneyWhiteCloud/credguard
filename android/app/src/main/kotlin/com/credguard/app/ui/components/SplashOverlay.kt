@@ -1,5 +1,7 @@
 package com.credguard.app.ui.components
 
+import androidx.compose.ui.tooling.preview.Preview
+import com.credguard.app.ui.theme.CredGuardTheme
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -175,3 +177,12 @@ fun SplashOverlay(onFinished: () -> Unit) {
         }
     }
 }
+
+@Preview(showBackground = true, name = "Splash Overlay")
+@Composable
+fun SplashOverlayPreview() {
+    CredGuardTheme(dynamicColor = false) {
+        SplashOverlay(onFinished = {})
+    }
+}
+

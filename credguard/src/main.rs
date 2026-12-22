@@ -186,6 +186,9 @@ impl CredDiagRecord {
 
 #[derive(Debug, Serialize)]
 struct LogRecord {
+    /// Stable per-record identifier shared with the wake-up broadcast (`--es event_id`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_id: Option<String>,
     unix_ts_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     ktime_ns: Option<u64>,
@@ -754,6 +757,7 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
         );
         let has_full_quad = (event.cred_flags & CRED_FLAG_FULL_QUAD_VALID) != 0;
         let record = LogRecord {
+            event_id: Some(ctx.logger.next_event_id()),
             unix_ts_ms: unix_ts_ms(),
             ktime_ns: Some(event.ts_ns),
             severity: "warn",
@@ -923,9 +927,11 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
         );
     }
 
+    let event_id = ctx.logger.next_event_id();
     if !suppressed {
-        let (title, body, meta) =
+        let (title, body, mut meta) =
             format_event_notification(ctx.locale, kind, reason, &event, &comm, &snapshot);
+        meta.event_id = Some(event_id.clone());
         ctx.notifier
             .notify(kind.as_str(), severity, title, body, meta);
     }
@@ -935,6 +941,7 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
     let tid_root_origin = (event.cred_flags & CRED_FLAG_TID_ROOT_ORIGIN) != 0;
 
     let record = LogRecord {
+        event_id: Some(event_id),
         unix_ts_ms: unix_ts_ms(),
         ktime_ns: Some(event.ts_ns),
         severity,
@@ -1077,6 +1084,7 @@ fn format_event_notification(
         comm: Some(comm.to_string()),
         exe: snapshot.exe.clone(),
         extra_path: first_fd,
+        event_id: None,
     };
     (title, body, meta)
 }
@@ -1089,6 +1097,7 @@ fn log_selinux_transition(
 ) {
     warn!("SELinux state event: {}", transition.as_event_str());
     let severity = transition.severity();
+    let event_id = logger.next_event_id();
     if severity == "critical" {
         let (title, body) = match locale {
             LocaleKind::ZhCn => (
@@ -1118,10 +1127,14 @@ fn log_selinux_transition(
             severity,
             title,
             body,
-            NotifyMeta::default(),
+            NotifyMeta {
+                event_id: Some(event_id.clone()),
+                ..Default::default()
+            },
         );
     }
     let record = LogRecord {
+        event_id: Some(event_id),
         unix_ts_ms: unix_ts_ms(),
         ktime_ns: None,
         severity,
@@ -1165,6 +1178,7 @@ fn log_integrity_violation(
     );
     let exp_short = &violation.expected_sha256[..12.min(violation.expected_sha256.len())];
     let act_short = &violation.actual_sha256[..12.min(violation.actual_sha256.len())];
+    let event_id = logger.next_event_id();
     let (title, body) = match locale {
         LocaleKind::ZhCn => (
             format!("CredGuard 高危告警: 系统文件被篡改 ({})", violation.path),
@@ -1191,10 +1205,12 @@ fn log_integrity_violation(
             reason: Some("sha256_baseline_changed".to_string()),
             pid,
             extra_path: Some(violation.path.clone()),
+            event_id: Some(event_id.clone()),
             ..Default::default()
         },
     );
     let record = LogRecord {
+        event_id: Some(event_id),
         unix_ts_ms: unix_ts_ms(),
         ktime_ns: None,
         severity: "critical",

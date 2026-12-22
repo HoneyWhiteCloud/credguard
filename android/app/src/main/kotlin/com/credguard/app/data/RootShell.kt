@@ -60,8 +60,24 @@ object RootShell {
         }
     }
 
-    suspend fun hasRoot(): Boolean {
-        val res = exec("id -u", timeoutMs = 4_000L)
-        return res.exitCode == 0 && res.stdout.trim() == "0"
+    suspend fun hasRoot(): Boolean = checkRoot(timeoutMs = 4_000L) == RootCheck.GRANTED
+
+    /**
+     * Root probe with a timeout long enough for the user to answer the root manager's
+     * first-time grant dialog (Magisk / KernelSU / APatch typically wait 10–20s), and a
+     * classified result so the UI can tell "denied" apart from "still waiting / timed out".
+     */
+    suspend fun checkRoot(timeoutMs: Long = FIRST_GRANT_TIMEOUT_MS): RootCheck {
+        val res = exec("id -u", timeoutMs = timeoutMs)
+        return when {
+            res.exitCode == 0 && res.stdout.trim() == "0" -> RootCheck.GRANTED
+            res.exitCode == 124 -> RootCheck.TIMEOUT
+            res.exitCode == 127 -> RootCheck.UNAVAILABLE
+            else -> RootCheck.DENIED
+        }
     }
+
+    const val FIRST_GRANT_TIMEOUT_MS = 30_000L
 }
+
+enum class RootCheck { GRANTED, DENIED, TIMEOUT, UNAVAILABLE }

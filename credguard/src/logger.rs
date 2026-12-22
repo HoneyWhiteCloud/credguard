@@ -2,18 +2,25 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Context;
 use serde::Serialize;
 
 /// Append-only JSONL writer with single-backup size-based rotation (`<path>.1`).
+///
+/// Every record can carry a stable `event_id` (`<daemon-start-ms-hex>-<counter-hex>`), allocated
+/// via [`JsonlLogger::next_event_id`] *before* the notification is dispatched so the Android app
+/// can deep-link a notification to the exact JSONL record it describes.
 pub struct JsonlLogger {
     path: PathBuf,
     backup_path: PathBuf,
     max_bytes: u64,
     current_bytes: u64,
     writer: BufWriter<File>,
+    event_id_prefix: String,
+    event_counter: u64,
 }
 
 impl JsonlLogger {
@@ -28,13 +35,27 @@ impl JsonlLogger {
         let backup_path = PathBuf::from(format!("{}.1", path.display()));
         let (writer, current_bytes) = open_append(&path)?;
 
+        let start_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
         Ok(Self {
             path,
             backup_path,
             max_bytes,
             current_bytes,
             writer,
+            event_id_prefix: format!("{start_ms:x}"),
+            event_counter: 0,
         })
+    }
+
+    /// Allocates a process-unique, monotonically increasing event identifier. The daemon start
+    /// timestamp prefix keeps IDs unique across restarts without persisting a counter.
+    pub fn next_event_id(&mut self) -> String {
+        self.event_counter = self.event_counter.wrapping_add(1);
+        format!("{}-{:x}", self.event_id_prefix, self.event_counter)
     }
 
     pub fn write_record<T: Serialize>(&mut self, record: &T) -> anyhow::Result<()> {
@@ -113,6 +134,27 @@ mod tests {
         assert!(backup_path.exists());
         assert!(!fs::read_to_string(&log_path).unwrap().is_empty());
         assert!(!fs::read_to_string(&backup_path).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_ids_are_unique_and_prefixed() {
+        let dir = std::env::temp_dir().join(format!("credguard-evid-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut logger = JsonlLogger::new(dir.join("events.jsonl"), 0).unwrap();
+        let a = logger.next_event_id();
+        let b = logger.next_event_id();
+        assert_ne!(a, b);
+        let (pa, ca) = a.split_once('-').unwrap();
+        let (pb, cb) = b.split_once('-').unwrap();
+        assert_eq!(pa, pb);
+        assert_eq!(
+            u64::from_str_radix(ca, 16).unwrap() + 1,
+            u64::from_str_radix(cb, 16).unwrap()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

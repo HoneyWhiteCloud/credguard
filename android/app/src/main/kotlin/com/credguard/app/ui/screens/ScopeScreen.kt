@@ -2,6 +2,10 @@
 
 package com.credguard.app.ui.screens
 
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.Surface
+import com.credguard.app.ui.theme.CredGuardTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -12,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -46,6 +51,7 @@ private val TARGET_BOUNDARIES = listOf(
 @Composable
 fun ScopeScreen(
     state: CredGuardUiState,
+    listState: LazyListState,
     onApplyPreset: (PresetId) -> Unit,
     onUpdateDraft: ((CredGuardConfig) -> CredGuardConfig) -> Unit,
     onToggleHardening: (Boolean) -> Unit,
@@ -56,6 +62,7 @@ fun ScopeScreen(
         TARGET_BOUNDARIES.none { (_, target) -> cfg.targetUidMax == target }
 
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
@@ -325,3 +332,24 @@ fun ScopeScreen(
         item { Spacer(modifier = Modifier.height(20.dp)) }
     }
 }
+
+// -------------------------------------------------------------------------------------------
+// Previews
+// -------------------------------------------------------------------------------------------
+
+@Preview(showBackground = true, name = "Scope Screen Light")
+@Composable
+fun ScopeScreenPreview() {
+    CredGuardTheme(dynamicColor = false) {
+        Surface {
+            ScopeScreen(
+                state = CredGuardUiState(showSplash = false),
+                listState = rememberLazyListState(),
+                onApplyPreset = {},
+                onUpdateDraft = {},
+                onToggleHardening = {},
+            )
+        }
+    }
+}
+

@@ -38,6 +38,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.tooling.preview.Preview
+import com.credguard.app.ui.theme.CredGuardTheme
 import com.credguard.app.R
 import com.credguard.app.data.AppInfoResolver
 import com.credguard.app.data.ResolvedAppInfo
@@ -353,3 +355,46 @@ private fun WarningBox(title: String, lines: List<String>) {
         }
     }
 }
+
+// -------------------------------------------------------------------------------------------
+// Previews
+// -------------------------------------------------------------------------------------------
+
+@Preview(showBackground = true, name = "Busy Status Bar")
+@Composable
+fun BusyStatusBarPreview() {
+    CredGuardTheme(dynamicColor = false) {
+        Column {
+            BusyStatusBar(loading = true, busyMessage = "正在更新策略配置…")
+        }
+    }
+}
+
+@Preview(showBackground = true, name = "Confirm Stop Daemon Dialog")
+@Composable
+fun ConfirmStopDaemonPreview() {
+    CredGuardTheme(dynamicColor = false) {
+        ConfirmDialogHost(
+            request = ConfirmRequest.StopDaemon,
+            resolvedApps = emptyMap(),
+            onConfirm = {},
+            onDismiss = {},
+            onExportFirst = {},
+            onDiscardAndExit = {},
+        )
+    }
+}
+
+@Preview(showBackground = true, name = "Test Notify Choice Dialog")
+@Composable
+fun TestNotifyChoiceDialogPreview() {
+    CredGuardTheme(dynamicColor = false) {
+        TestNotifyChoiceDialog(
+            changedCount = 3,
+            onSaveAndTest = {},
+            onTestSaved = {},
+            onDismiss = {},
+        )
+    }
+}
+

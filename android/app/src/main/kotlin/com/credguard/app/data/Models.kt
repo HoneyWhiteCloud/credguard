@@ -469,7 +469,17 @@ data class EventRecord(
     val integrity: IntegrityViolation? = null,
     val proc: ProcSnapshot? = null,
     val rawJson: String,
+    /** Stable record id written by the redesign daemon (`event_id`); null for legacy records. */
+    val eventId: String? = null,
+    /**
+     * Stable list identity. Uses [eventId] when present, otherwise a content-derived fallback.
+     * Never depends on list position, so prepending new events keeps expanded state intact.
+     */
+    val key: String = eventId ?: "$unixTsMs:${tid ?: pid ?: 0}:$event:${rawJson.hashCode()}",
 ) {
+    val isEscalation: Boolean
+        get() = event == "uid_escalation" || event == "commit_creds_escalation"
+
     companion object {
         fun fromJson(line: String): EventRecord? {
             val trimmed = line.trim()
@@ -525,12 +535,37 @@ data class EventRecord(
                     integrity = integrity,
                     proc = proc,
                     rawJson = obj.toString(2),
+                    eventId = obj.optStringOrNull("event_id"),
                 )
             } catch (_: Exception) {
                 null
             }
         }
     }
+}
+
+/**
+ * Makes [EventRecord.key] unique within a list (oldest → newest order) by suffixing identical
+ * legacy records with their occurrence index. Older occurrences keep their suffix when new lines
+ * are appended, so keys stay stable across refreshes.
+ */
+fun List<EventRecord>.withUniqueKeys(): List<EventRecord> {
+    val seen = HashMap<String, Int>(size)
+    return map { ev ->
+        val n = seen.merge(ev.key, 1, Int::plus) ?: 1
+        if (n == 1) ev else ev.copy(key = "${ev.key}#$n")
+    }
+}
+
+/** Number of top-level config keys that differ between two configs (used for "N 项未保存"). */
+fun CredGuardConfig.changedKeyCount(other: CredGuardConfig): Int {
+    val a = toJson()
+    val b = other.toJson()
+    val keys = buildSet {
+        a.keys().forEach { add(it) }
+        b.keys().forEach { add(it) }
+    }
+    return keys.count { k -> a.opt(k)?.toString() != b.opt(k)?.toString() }
 }
 
 private fun JSONObject.optStringOrNull(key: String): String? =

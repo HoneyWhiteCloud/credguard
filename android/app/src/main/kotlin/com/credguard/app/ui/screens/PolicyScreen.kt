@@ -2,6 +2,9 @@
 
 package com.credguard.app.ui.screens
 
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.credguard.app.ui.theme.CredGuardTheme
 import android.content.Intent
 import android.provider.Settings
 import androidx.compose.foundation.clickable
@@ -20,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -51,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -70,13 +75,20 @@ import com.credguard.app.ui.components.NumberInputField
 import com.credguard.app.ui.components.SectionCard
 import com.credguard.app.ui.components.SettingSwitchRow
 import com.credguard.app.ui.components.pressScale
+import com.credguard.app.ui.components.rememberAbsolutePathValidator
 import com.credguard.app.ui.theme.TabularTextStyle
 import java.util.Locale
 
 @Composable
 fun PolicyScreen(
     state: CredGuardUiState,
+    listState: LazyListState,
     onUpdateDraft: ((CredGuardConfig) -> CredGuardConfig) -> Unit,
+    onUpdateDraftWithUndo: (
+        message: String,
+        apply: (CredGuardConfig) -> CredGuardConfig,
+        revert: (CredGuardConfig) -> CredGuardConfig,
+    ) -> Unit,
     onTestNotify: () -> Unit,
     onOptimizeWakeWhitelist: () -> Unit,
     onLoadInstalledApps: () -> Unit,
@@ -84,11 +96,15 @@ fun PolicyScreen(
     val context = LocalContext.current
     val cfg = state.draftConfig
     var showAppPicker by remember { mutableStateOf(false) }
+    val pathValidator = rememberAbsolutePathValidator()
+    val resources = LocalResources.current
+    fun removedMsg(label: String) = resources.getString(R.string.rd_msg_removed, label)
 
     val ktlsComms = cfg.allowedSyscallComms["ktls"].orEmpty()
     val advancedWhitelistCount = cfg.allowedEscalationExes.size + cfg.allowedEscalationComms.size + ktlsComms.size
 
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
@@ -224,9 +240,12 @@ fun PolicyScreen(
                     },
                     onRemove = { raw ->
                         raw.toIntOrNull()?.let { uid ->
-                            onUpdateDraft { prev ->
-                                prev.copy(allowedEscalationUids = prev.allowedEscalationUids - uid)
-                            }
+                            val app = state.resolvedApps[uid] ?: AppInfoResolver.getCachedInfo(uid)
+                            onUpdateDraftWithUndo(
+                                removedMsg(app?.label?.let { "$it ($uid)" } ?: "UID $uid"),
+                                { prev -> prev.copy(allowedEscalationUids = prev.allowedEscalationUids - uid) },
+                                { prev -> prev.copy(allowedEscalationUids = (prev.allowedEscalationUids + uid).distinct()) },
+                            )
                         }
                     },
                 )
@@ -240,8 +259,15 @@ fun PolicyScreen(
                         title = stringResource(R.string.label_allowed_exes),
                         items = cfg.allowedEscalationExes,
                         placeholder = "/data/adb/ksud",
+                        validator = pathValidator,
                         onAdd = { path -> onUpdateDraft { prev -> prev.copy(allowedEscalationExes = prev.allowedEscalationExes + path) } },
-                        onRemove = { path -> onUpdateDraft { prev -> prev.copy(allowedEscalationExes = prev.allowedEscalationExes - path) } },
+                        onRemove = { path ->
+                            onUpdateDraftWithUndo(
+                                removedMsg(path),
+                                { prev -> prev.copy(allowedEscalationExes = prev.allowedEscalationExes - path) },
+                                { prev -> prev.copy(allowedEscalationExes = (prev.allowedEscalationExes + path).distinct()) },
+                            )
+                        },
                     )
 
                     ChipListEditor(
@@ -249,7 +275,13 @@ fun PolicyScreen(
                         items = cfg.allowedEscalationComms,
                         placeholder = stringResource(R.string.placeholder_keep_empty),
                         onAdd = { c -> onUpdateDraft { prev -> prev.copy(allowedEscalationComms = prev.allowedEscalationComms + c) } },
-                        onRemove = { c -> onUpdateDraft { prev -> prev.copy(allowedEscalationComms = prev.allowedEscalationComms - c) } },
+                        onRemove = { c ->
+                            onUpdateDraftWithUndo(
+                                removedMsg(c),
+                                { prev -> prev.copy(allowedEscalationComms = prev.allowedEscalationComms - c) },
+                                { prev -> prev.copy(allowedEscalationComms = (prev.allowedEscalationComms + c).distinct()) },
+                            )
+                        },
                     )
 
                     ChipListEditor(
@@ -264,12 +296,18 @@ fun PolicyScreen(
                             }
                         },
                         onRemove = { comm ->
-                            onUpdateDraft { prev ->
+                            val removeKtls: (CredGuardConfig) -> CredGuardConfig = { prev ->
                                 val nextMap = prev.allowedSyscallComms.toMutableMap()
                                 val remaining = nextMap["ktls"].orEmpty() - comm
                                 if (remaining.isEmpty()) nextMap.remove("ktls") else nextMap["ktls"] = remaining
                                 prev.copy(allowedSyscallComms = nextMap)
                             }
+                            val restoreKtls: (CredGuardConfig) -> CredGuardConfig = { prev ->
+                                val nextMap = prev.allowedSyscallComms.toMutableMap()
+                                nextMap["ktls"] = (nextMap["ktls"].orEmpty() + comm).distinct()
+                                prev.copy(allowedSyscallComms = nextMap)
+                            }
+                            onUpdateDraftWithUndo(removedMsg(comm), removeKtls, restoreKtls)
                         },
                     )
                 }
@@ -493,8 +531,15 @@ fun PolicyScreen(
                         title = stringResource(R.string.label_integrity_files),
                         items = cfg.integrityFiles,
                         placeholder = "/system/bin/iptables",
+                        validator = pathValidator,
                         onAdd = { p -> onUpdateDraft { prev -> prev.copy(integrityFiles = prev.integrityFiles + p) } },
-                        onRemove = { p -> onUpdateDraft { prev -> prev.copy(integrityFiles = prev.integrityFiles - p) } },
+                        onRemove = { p ->
+                            onUpdateDraftWithUndo(
+                                removedMsg(p),
+                                { prev -> prev.copy(integrityFiles = prev.integrityFiles - p) },
+                                { prev -> prev.copy(integrityFiles = (prev.integrityFiles + p).distinct()) },
+                            )
+                        },
                     )
 
                     ChipListEditor(
@@ -502,7 +547,13 @@ fun PolicyScreen(
                         items = cfg.watchedParentDaemons,
                         placeholder = "netd",
                         onAdd = { p -> onUpdateDraft { prev -> prev.copy(watchedParentDaemons = prev.watchedParentDaemons + p) } },
-                        onRemove = { p -> onUpdateDraft { prev -> prev.copy(watchedParentDaemons = prev.watchedParentDaemons - p) } },
+                        onRemove = { p ->
+                            onUpdateDraftWithUndo(
+                                removedMsg(p),
+                                { prev -> prev.copy(watchedParentDaemons = prev.watchedParentDaemons - p) },
+                                { prev -> prev.copy(watchedParentDaemons = (prev.watchedParentDaemons + p).distinct()) },
+                            )
+                        },
                     )
 
                     ChipListEditor(
@@ -510,7 +561,13 @@ fun PolicyScreen(
                         items = cfg.suspiciousExecPrefixes,
                         placeholder = "/data/local/tmp/",
                         onAdd = { p -> onUpdateDraft { prev -> prev.copy(suspiciousExecPrefixes = prev.suspiciousExecPrefixes + p) } },
-                        onRemove = { p -> onUpdateDraft { prev -> prev.copy(suspiciousExecPrefixes = prev.suspiciousExecPrefixes - p) } },
+                        onRemove = { p ->
+                            onUpdateDraftWithUndo(
+                                removedMsg(p),
+                                { prev -> prev.copy(suspiciousExecPrefixes = prev.suspiciousExecPrefixes - p) },
+                                { prev -> prev.copy(suspiciousExecPrefixes = (prev.suspiciousExecPrefixes + p).distinct()) },
+                            )
+                        },
                     )
                 }
             }
@@ -679,3 +736,26 @@ private fun InstalledAppPickerSheet(
         }
     }
 }
+
+// -------------------------------------------------------------------------------------------
+// Previews
+// -------------------------------------------------------------------------------------------
+
+@Preview(showBackground = true, name = "Policy Screen Light")
+@Composable
+fun PolicyScreenPreview() {
+    CredGuardTheme(dynamicColor = false) {
+        Surface {
+            PolicyScreen(
+                state = CredGuardUiState(showSplash = false),
+                listState = rememberLazyListState(),
+                onUpdateDraft = {},
+                onUpdateDraftWithUndo = { _, _, _ -> },
+                onTestNotify = {},
+                onOptimizeWakeWhitelist = {},
+                onLoadInstalledApps = {},
+            )
+        }
+    }
+}
+

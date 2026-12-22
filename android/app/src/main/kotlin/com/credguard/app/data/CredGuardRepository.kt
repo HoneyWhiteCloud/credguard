@@ -292,6 +292,7 @@ object CredGuardRepository {
             .lineSequence()
             .mapNotNull(EventRecord::fromJson)
             .toList()
+            .withUniqueKeys()
             .asReversed()
     }
 

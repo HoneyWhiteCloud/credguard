@@ -161,6 +161,7 @@ object NotificationHelper {
         comm: String? = null,
         exe: String? = null,
         extraPath: String? = null,
+        eventId: String? = null,
     ): Boolean {
         val ctx = LocaleHelper.wrapContext(context)
         val isCritical = severity == "critical"
@@ -174,6 +175,8 @@ object NotificationHelper {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(MainActivity.EXTRA_OPEN_TAB, "logs")
             putExtra(MainActivity.EXTRA_ALERT_EVENT, event)
+            // Lets the app scroll to and expand the exact JSONL record (redesign daemon only).
+            if (!eventId.isNullOrBlank()) putExtra(MainActivity.EXTRA_EVENT_ID, eventId)
         }
         val pendingIntent = PendingIntent.getActivity(
             ctx,

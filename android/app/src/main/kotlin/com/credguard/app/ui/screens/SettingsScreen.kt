@@ -2,6 +2,8 @@
 
 package com.credguard.app.ui.screens
 
+import androidx.compose.ui.tooling.preview.Preview
+import com.credguard.app.ui.theme.CredGuardTheme
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -138,7 +140,7 @@ fun SettingsScreen(
         },
         snackbarHost = {
             if (snackbarHostState != null) {
-                SnackbarHost(hostState = snackbarHostState)
+                com.credguard.app.ui.components.CredGuardSnackbarHost(hostState = snackbarHostState)
             }
         },
     ) { innerPadding ->
@@ -512,3 +514,30 @@ fun SettingsScreen(
         }
     }
 }
+
+// -------------------------------------------------------------------------------------------
+// Previews
+// -------------------------------------------------------------------------------------------
+
+@Preview(showBackground = true, name = "Settings Screen Light")
+@Composable
+fun SettingsScreenPreview() {
+    CredGuardTheme(dynamicColor = false) {
+        SettingsScreen(
+            state = CredGuardUiState(showSplash = false),
+            currentLanguage = AppLanguage.SYSTEM,
+            snackbarHostState = null,
+            onBack = {},
+            onUpdateEventBufferSize = {},
+            onUpdateDaemonLogLines = {},
+            onToggleDefaultHideSuppressed = {},
+            onToggleReconcileHistorical = {},
+            onPruneAllowlistedHistory = {},
+            onSelectLanguage = {},
+            onToggleSplashAnimation = {},
+            onToggleAutoRefreshOnResume = {},
+            onOpenProjectAbout = {},
+        )
+    }
+}
+

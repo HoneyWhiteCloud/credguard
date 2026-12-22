@@ -2,6 +2,8 @@
 
 package com.credguard.app.ui.components
 
+import androidx.compose.ui.tooling.preview.Preview
+import com.credguard.app.ui.theme.CredGuardTheme
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.RepeatMode
@@ -37,6 +39,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -68,11 +71,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -84,6 +90,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -338,11 +345,18 @@ fun SettingSwitchRow(
     enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
+    // Single toggleable node with Role.Switch: TalkBack announces one control instead of a
+    // clickable row plus a separately focusable Switch.
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
             .padding(vertical = 8.dp, horizontal = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
@@ -362,11 +376,23 @@ fun SettingSwitchRow(
         Switch(
             checked = checked,
             enabled = enabled,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
         )
     }
 }
 
+/** Tracks inputs whose current text is invalid so the save bar can block saving. */
+class InputValidityTracker {
+    val invalid = mutableStateMapOf<Any, String>()
+}
+
+val LocalInputValidity = staticCompositionLocalOf<InputValidityTracker?> { null }
+
+/**
+ * Numeric field that never rewrites what the user is typing. Valid in-range values are committed
+ * immediately; empty / out-of-range text is kept as typed, flagged with an error and reported to
+ * [LocalInputValidity] (which disables "保存并重载") instead of being silently clamped.
+ */
 @Composable
 fun NumberInputField(
     label: String,
@@ -378,23 +404,38 @@ fun NumberInputField(
 ) {
     var text by remember { mutableStateOf(value.toString()) }
     LaunchedEffect(value) {
-        val current = text.toLongOrNull()
-        if (current != value) {
+        if (text.toLongOrNull() != value) {
             text = value.toString()
         }
+    }
+    val parsed = text.toLongOrNull()
+    val error = when {
+        parsed == null -> stringResource(R.string.rd_err_number)
+        parsed !in min..max -> stringResource(R.string.rd_err_range, min, max)
+        else -> null
+    }
+    val tracker = LocalInputValidity.current
+    val trackerKey = remember { Any() }
+    DisposableEffect(tracker, error, label) {
+        if (error != null) tracker?.invalid?.put(trackerKey, label) else tracker?.invalid?.remove(trackerKey)
+        onDispose { tracker?.invalid?.remove(trackerKey) }
     }
 
     OutlinedTextField(
         value = text,
         onValueChange = { raw ->
-            val filtered = raw.filter { it.isDigit() }
+            val filtered = raw.filter { it.isDigit() }.take(12)
             text = filtered
-            val parsed = filtered.toLongOrNull()
-            if (parsed != null) {
-                onValueCommit(parsed.coerceIn(min, max))
-            }
+            filtered.toLongOrNull()?.takeIf { it in min..max }?.let(onValueCommit)
         },
         label = { Text(label) },
+        isError = error != null,
+        supportingText = {
+            Text(
+                text = error ?: stringResource(R.string.rd_hint_range, min, max),
+                maxLines = 1,
+            )
+        },
         singleLine = true,
         keyboardOptions = KeyboardOptions(
             keyboardType = KeyboardType.Number,
@@ -411,19 +452,27 @@ fun ChipListEditor(
     placeholder: String,
     numericOnly: Boolean = false,
     labelFormatter: (String) -> String = { it },
+    validator: (String) -> String? = { null },
     onAdd: (String) -> Unit,
     onRemove: (String) -> Unit,
 ) {
     var input by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    val duplicateMsg = stringResource(R.string.rd_err_duplicate)
+    val numberMsg = stringResource(R.string.rd_err_number)
 
     fun submit() {
         val clean = input.trim()
         if (clean.isEmpty()) return
-        if (numericOnly && clean.toIntOrNull() == null) return
-        if (clean !in items) {
-            onAdd(clean)
+        error = when {
+            numericOnly && clean.toIntOrNull() == null -> numberMsg
+            clean in items -> duplicateMsg
+            else -> validator(clean)
         }
-        input = ""
+        if (error == null) {
+            onAdd(clean)
+            input = ""
+        }
     }
 
     Column(
@@ -447,16 +496,27 @@ fun ChipListEditor(
             ) {
                 for (item in items) {
                     val display = labelFormatter(item)
+                    val removeLabel = stringResource(R.string.action_remove, display)
+                    // Only the trailing × removes an entry; tapping the chip body is inert so a
+                    // scroll / mis-tap can no longer silently delete a security rule.
                     InputChip(
                         selected = false,
-                        onClick = { onRemove(item) },
+                        onClick = {},
                         label = { Text(display) },
                         trailingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = stringResource(R.string.action_remove, display),
-                                modifier = Modifier.size(16.dp),
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .clip(CircleShape)
+                                    .clickable(role = Role.Button, onClickLabel = removeLabel) { onRemove(item) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = removeLabel,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
                         },
                     )
                 }
@@ -465,16 +525,19 @@ fun ChipListEditor(
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             OutlinedTextField(
                 value = input,
                 onValueChange = { raw ->
                     input = if (numericOnly) raw.filter { it.isDigit() } else raw
+                    error = null
                 },
                 placeholder = { Text(placeholder) },
                 singleLine = true,
+                isError = error != null,
+                supportingText = error?.let { msg -> { Text(msg) } },
                 keyboardOptions = KeyboardOptions(
                     keyboardType = if (numericOnly) KeyboardType.Number else KeyboardType.Text,
                     imeAction = ImeAction.Done,
@@ -484,12 +547,19 @@ fun ChipListEditor(
             )
             FilledTonalIconButton(
                 onClick = { submit() },
-                modifier = Modifier.pressScale(),
+                modifier = Modifier.padding(top = 4.dp).pressScale(),
             ) {
                 Icon(Icons.Rounded.Add, contentDescription = stringResource(R.string.action_add))
             }
         }
     }
+}
+
+/** Validator for absolute filesystem paths / prefixes. */
+@Composable
+fun rememberAbsolutePathValidator(): (String) -> String? {
+    val msg = stringResource(R.string.rd_err_path_must_be_absolute)
+    return remember(msg) { { v: String -> if (v.startsWith("/")) null else msg } }
 }
 
 @Composable
@@ -620,3 +690,59 @@ private fun ExportFormatOption(
         }
     }
 }
+
+// -------------------------------------------------------------------------------------------
+// Previews
+// -------------------------------------------------------------------------------------------
+
+@Preview(showBackground = true, name = "Pulsing Status Dot")
+@Composable
+fun PulsingStatusDotPreview() {
+    CredGuardTheme(dynamicColor = false) {
+        Row(
+            modifier = Modifier.padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            PulsingStatusDot(active = true)
+            PulsingStatusDot(active = false)
+        }
+    }
+}
+
+@Preview(showBackground = true, name = "Section Card & Switch Row")
+@Composable
+fun SectionCardPreview() {
+    CredGuardTheme(dynamicColor = false) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            SectionCard(
+                title = "核心防护",
+                subtitle = "管理基础策略与事件过滤",
+            ) {
+                SettingSwitchRow(
+                    title = "硬化保护",
+                    subtitle = "限制未授权的权限提升尝试",
+                    checked = true,
+                    onCheckedChange = {},
+                )
+            }
+        }
+    }
+}
+
+@Preview(showBackground = true, name = "Chip List Editor")
+@Composable
+fun ChipListEditorPreview() {
+    CredGuardTheme(dynamicColor = false) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            ChipListEditor(
+                title = "自动放行 App UID",
+                items = listOf("10182", "1000"),
+                placeholder = "输入 UID (如 10182)",
+                numericOnly = true,
+                onAdd = {},
+                onRemove = {},
+            )
+        }
+    }
+}
+

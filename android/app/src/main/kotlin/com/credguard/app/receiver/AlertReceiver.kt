@@ -24,6 +24,7 @@ class AlertReceiver : BroadcastReceiver() {
         val comm = intent.getStringExtra("comm")?.takeIf { it.isNotBlank() }
         val exe = intent.getStringExtra("exe")?.takeIf { it.isNotBlank() }
         val extraPath = intent.getStringExtra("extra_path")?.takeIf { it.isNotBlank() }
+        val eventId = intent.getStringExtra("event_id")?.takeIf { it.isNotBlank() }
 
         val channelId = if (severity == "critical") {
             NotificationHelper.CHANNEL_CRITICAL
@@ -51,6 +52,7 @@ class AlertReceiver : BroadcastReceiver() {
             comm = comm,
             exe = exe,
             extraPath = extraPath,
+            eventId = eventId,
         )
         resultCode = if (posted) {
             Activity.RESULT_OK

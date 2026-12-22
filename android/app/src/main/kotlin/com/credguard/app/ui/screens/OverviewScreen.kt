@@ -2,8 +2,12 @@
 
 package com.credguard.app.ui.screens
 
-import android.content.Intent
-import android.provider.Settings
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.credguard.app.ui.theme.CredGuardTheme
+import com.credguard.app.data.DaemonStatus
+import com.credguard.app.data.EventRecord
+import com.credguard.app.data.ResolvedAppInfo
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateIntAsState
@@ -28,6 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -57,13 +62,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.credguard.app.R
 import com.credguard.app.data.AppInfoResolver
+import com.credguard.app.data.RootCheck
 import com.credguard.app.ui.CredGuardUiState
 import com.credguard.app.ui.EventFilter
 import com.credguard.app.ui.components.AppIconBadge
@@ -78,7 +83,9 @@ import java.util.Locale
 @Composable
 fun OverviewScreen(
     state: CredGuardUiState,
-    onRequestNotificationPermission: () -> Unit,
+    listState: LazyListState,
+    onFixNotifications: () -> Unit,
+    onRetryRoot: () -> Unit,
     onStartOrRestart: () -> Unit,
     onRequestStop: () -> Unit,
     onTestNotify: () -> Unit,
@@ -86,13 +93,13 @@ fun OverviewScreen(
     onOptimizeWakeWhitelist: () -> Unit,
     onOpenExportSheet: () -> Unit,
     onOpenLogs: (EventFilter) -> Unit,
+    onOpenEvent: (String) -> Unit,
     onOpenPolicy: () -> Unit,
     onOpenScope: () -> Unit,
 ) {
-    val context = LocalContext.current
     val status = state.status
     val selinuxOk = status.selinuxMode.equals("Enforcing", ignoreCase = true)
-    val recentCriticals = state.events.filter { it.severity == "critical" }.take(3)
+    val recentCriticals = state.events.filter { it.severity == "critical" && !it.suppressed }.take(3)
 
     val heroBg by animateColorAsState(
         targetValue = if (status.running) {
@@ -109,15 +116,8 @@ fun OverviewScreen(
     val animBaselineCount by animateIntAsState(status.baselineCount, tween(360), label = "base_cnt")
     val animAttachedProbes by animateIntAsState(status.attachedProbes, tween(360), label = "probes_cnt")
 
-    fun openNotificationSettings() {
-        onRequestNotificationPermission()
-        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-        }
-        runCatching { context.startActivity(intent) }
-    }
-
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
@@ -127,15 +127,36 @@ fun OverviewScreen(
 
         item {
             AnimatedVisibility(
-                visible = state.rootGranted == false || (state.rootGranted == true && !status.moduleInstalled),
+                visible = state.rootChecking,
+                enter = fadeIn(tween(220)) + expandVertically(),
+                exit = fadeOut(tween(160)) + shrinkVertically(),
+            ) {
+                BannerCard(
+                    title = stringResource(R.string.rd_root_waiting_title),
+                    body = stringResource(R.string.rd_root_waiting_body),
+                    isError = false,
+                )
+            }
+        }
+
+        item {
+            AnimatedVisibility(
+                visible = state.rootGranted == false || (state.rootGranted == true && !status.moduleInstalled && !state.loading),
                 enter = fadeIn(tween(220)) + expandVertically(),
                 exit = fadeOut(tween(160)) + shrinkVertically(),
             ) {
                 if (state.rootGranted == false) {
+                    val (titleRes, bodyRes) = when (state.rootCheck) {
+                        RootCheck.TIMEOUT -> R.string.rd_root_timeout_title to R.string.rd_root_timeout_body
+                        RootCheck.UNAVAILABLE -> R.string.rd_root_unavailable_title to R.string.rd_root_unavailable_body
+                        else -> R.string.banner_no_root_title to R.string.rd_root_denied_body
+                    }
                     BannerCard(
-                        title = stringResource(R.string.banner_no_root_title),
-                        body = stringResource(R.string.banner_no_root_body),
+                        title = stringResource(titleRes),
+                        body = stringResource(bodyRes),
                         isError = true,
+                        actionLabel = stringResource(R.string.rd_action_recheck),
+                        onAction = onRetryRoot,
                     )
                 } else {
                     BannerCard(
@@ -158,7 +179,7 @@ fun OverviewScreen(
                     body = stringResource(R.string.banner_no_notif_body),
                     isError = false,
                     actionLabel = stringResource(R.string.banner_no_notif_action),
-                    onAction = ::openNotificationSettings,
+                    onAction = onFixNotifications,
                 )
             }
         }
@@ -422,7 +443,7 @@ fun OverviewScreen(
                     EnvStatusPill(
                         label = stringResource(R.string.env_notif_perm),
                         ok = state.notificationsGranted,
-                        onClick = if (!state.notificationsGranted) ::openNotificationSettings else null,
+                        onClick = if (!state.notificationsGranted) onFixNotifications else null,
                     )
                     EnvStatusPill(
                         label = stringResource(R.string.env_battery_opt),
@@ -466,7 +487,7 @@ fun OverviewScreen(
                                 .fillMaxWidth()
                                 .clip(shape)
                                 .pressScale()
-                                .clickable { onOpenLogs(EventFilter.CRITICAL) },
+                                .clickable(onClickLabel = stringResource(R.string.rd_a11y_open_event)) { onOpenEvent(ev.key) },
                         ) {
                             Row(
                                 modifier = Modifier.padding(12.dp),
@@ -666,3 +687,136 @@ private fun EnvStatusPill(
 private fun formatShortTime(tsMs: Long): String = runCatching {
     SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(tsMs))
 }.getOrDefault(tsMs.toString())
+
+// -------------------------------------------------------------------------------------------
+// Previews
+// -------------------------------------------------------------------------------------------
+
+@Preview(showBackground = true, name = "Overview Screen Light")
+@Composable
+fun OverviewScreenPreview() {
+    val sampleState = CredGuardUiState(
+        showSplash = false,
+        rootGranted = true,
+        notificationsGranted = true,
+        loading = false,
+        status = DaemonStatus(
+            running = true,
+            selinuxMode = "Enforcing",
+            moduleVersion = "v0.4.0-beta.1 [D]",
+            totalEvents = 142,
+            criticalEvents = 3,
+            baselineCount = 28,
+            attachedProbes = 12,
+        ),
+        events = listOf(
+            EventRecord(
+                unixTsMs = System.currentTimeMillis() - 120000,
+                severity = "critical",
+                event = "uid_escalation",
+                comm = "su",
+                rawJson = "{}",
+                reason = "尝试提升至 root 权限",
+                newUid = 0,
+            ),
+            EventRecord(
+                unixTsMs = System.currentTimeMillis() - 600000,
+                severity = "info",
+                event = "ptrace",
+                comm = "system_server",
+                rawJson = "{}",
+                reason = "进程检测与调试",
+            ),
+        ),
+        resolvedApps = mapOf(
+            10182 to ResolvedAppInfo(
+                uid = 10182,
+                label = "Termux",
+                packageName = "com.termux",
+                isSystem = false,
+            ),
+        ),
+    )
+
+    CredGuardTheme(dynamicColor = false) {
+        Surface {
+            OverviewScreen(
+                state = sampleState,
+                listState = rememberLazyListState(),
+                onFixNotifications = {},
+                onRetryRoot = {},
+                onStartOrRestart = {},
+                onRequestStop = {},
+                onTestNotify = {},
+                onResetBaseline = {},
+                onOptimizeWakeWhitelist = {},
+                onOpenExportSheet = {},
+                onOpenLogs = {},
+                onOpenEvent = {},
+                onOpenPolicy = {},
+                onOpenScope = {},
+            )
+        }
+    }
+}
+
+@Preview(showBackground = true, name = "Overview Screen Dark", uiMode = android.content.res.Configuration.UI_MODE_NIGHT_YES)
+@Composable
+fun OverviewScreenDarkPreview() {
+    val sampleState = CredGuardUiState(
+        showSplash = false,
+        rootGranted = true,
+        notificationsGranted = true,
+        loading = false,
+        status = DaemonStatus(
+            running = true,
+            selinuxMode = "Enforcing",
+            moduleVersion = "v0.4.0-beta.1 [D]",
+            totalEvents = 142,
+            criticalEvents = 3,
+            baselineCount = 28,
+            attachedProbes = 12,
+        ),
+        events = listOf(
+            EventRecord(
+                unixTsMs = System.currentTimeMillis() - 120000,
+                severity = "critical",
+                event = "uid_escalation",
+                comm = "su",
+                rawJson = "{}",
+                reason = "尝试提升至 root 权限",
+                newUid = 0,
+            ),
+        ),
+        resolvedApps = mapOf(
+            10182 to ResolvedAppInfo(
+                uid = 10182,
+                label = "Termux",
+                packageName = "com.termux",
+                isSystem = false,
+            ),
+        ),
+    )
+
+    CredGuardTheme(darkTheme = true, dynamicColor = false) {
+        Surface {
+            OverviewScreen(
+                state = sampleState,
+                listState = rememberLazyListState(),
+                onFixNotifications = {},
+                onRetryRoot = {},
+                onStartOrRestart = {},
+                onRequestStop = {},
+                onTestNotify = {},
+                onResetBaseline = {},
+                onOptimizeWakeWhitelist = {},
+                onOpenExportSheet = {},
+                onOpenLogs = {},
+                onOpenEvent = {},
+                onOpenPolicy = {},
+                onOpenScope = {},
+            )
+        }
+    }
+}
+

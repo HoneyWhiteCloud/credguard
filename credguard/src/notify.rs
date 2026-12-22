@@ -36,6 +36,9 @@ pub struct NotifyMeta {
     pub comm: Option<String>,
     pub exe: Option<String>,
     pub extra_path: Option<String>,
+    /// Stable JSONL record identifier (see `JsonlLogger::next_event_id`) used by the app to
+    /// deep-link a notification tap to the exact event.
+    pub event_id: Option<String>,
 }
 
 struct NotifyJob {
@@ -527,6 +530,9 @@ fn build_app_broadcast_cmd(
     }
     if let Some(ref exe) = meta.exe {
         cmd.args(["--es", "exe", exe]);
+    }
+    if let Some(ref event_id) = meta.event_id {
+        cmd.args(["--es", "event_id", event_id]);
     }
     if let Some(ref extra_path) = meta.extra_path {
         cmd.args(["--es", "extra_path", extra_path]);

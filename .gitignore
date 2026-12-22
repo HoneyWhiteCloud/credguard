@@ -14,4 +14,6 @@ android/local.properties
 *.log
 *.jsonl
 *.jsonl.*
+__pycache__/
+*.py[cod]
 .DS_Store

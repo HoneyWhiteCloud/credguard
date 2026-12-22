@@ -15,12 +15,12 @@ on:
           - "M (Melatonin / Nightly)"
           - "C (Cortisol / Canary)"
       publish_release:
-        description: "Publish/refresh GitHub Pre-release (uncheck to build Actions artifact only)"
+        description: "Publish dated immutable GitHub Pre-release (uncheck to build Actions artifact only)"
         required: false
         default: true
         type: boolean
       force:
-        description: "Build even if HEAD matches the existing rolling tag commit"
+        description: "Build even if HEAD matches the latest dated tag for this channel"
         required: false
         default: false
         type: boolean
@@ -31,12 +31,13 @@ permissions:
   attestations: write
 
 concurrency:
-  group: rolling-${{ inputs.channel || 'M' }}
+  group: rolling-${{ startsWith(inputs.channel, 'C') && 'canary' || 'nightly' }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
   BPF_LINKER_VERSION: "v0.13.0"
+  RETENTION_COUNT: "5"
 
 jobs:
   rolling-build:
@@ -48,12 +49,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check if new commits exist since last rolling build
-        id: gate
+      - name: Resolve Neuro-Channel dated metadata
+        id: meta
         env:
-          EVENT_NAME: ${{ github.event_name }}
           INPUT_CHANNEL: ${{ inputs.channel || 'M (Melatonin / Nightly)' }}
-          INPUT_FORCE: ${{ inputs.force && 'true' || 'false' }}
         run: |
           if printf '%s' "$INPUT_CHANNEL" | grep -qiE '^C|cortisol|canary'; then
             ROLLING="canary"
@@ -62,27 +61,76 @@ jobs:
           fi
           echo "rolling=${ROLLING}" >> "$GITHUB_OUTPUT"
 
-          HEAD_SHA="$(git rev-parse HEAD)"
-          TAG_SHA="$(git rev-list -n 1 "refs/tags/${ROLLING}" 2>/dev/null || true)"
-          echo "HEAD=${HEAD_SHA}, refs/tags/${ROLLING}=${TAG_SHA:-<none>}"
+          python3 scripts/neuro_channel.py resolve \
+            --rolling "$ROLLING" \
+            --dated-tag \
+            --github-output "$GITHUB_OUTPUT"
 
-          if [ "$EVENT_NAME" = "schedule" ] && [ "$INPUT_FORCE" != "true" ] && [ -n "$TAG_SHA" ] && [ "$HEAD_SHA" = "$TAG_SHA" ]; then
-            echo "No new commits on main since last ${ROLLING} build; skipping."
-            echo "should_run=false" >> "$GITHUB_OUTPUT"
+      - name: Check new commits & same-day immutable tag gate
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          ROLLING: ${{ steps.meta.outputs.rolling }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          INPUT_PUBLISH: ${{ github.event_name == 'schedule' && 'true' || (inputs.publish_release && 'true' || 'false') }}
+          INPUT_FORCE: ${{ inputs.force && 'true' || 'false' }}
+        run: |
+          if [ "$ROLLING" = "canary" ]; then
+            TAG_GLOB='v*-alpha.0.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
           else
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            TAG_GLOB='v*-alpha.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
           fi
 
-      - name: Resolve Neuro-Channel rolling metadata & sync versions
-        id: meta
+          HEAD_SHA="$(git rev-parse HEAD)"
+          LAST_TAG="$(git tag -l "$TAG_GLOB" --sort=-v:refname | head -n 1 || true)"
+          LAST_TAG_SHA=""
+          if [ -n "$LAST_TAG" ]; then
+            LAST_TAG_SHA="$(git rev-list -n 1 "refs/tags/${LAST_TAG}" 2>/dev/null || true)"
+          fi
+          echo "HEAD=${HEAD_SHA}, latest ${ROLLING} tag=${LAST_TAG:-<none>} (${LAST_TAG_SHA:-<none>}), target=${RELEASE_TAG}"
+
+          TODAY_EXISTS="false"
+          if git rev-parse --verify --quiet "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            TODAY_EXISTS="true"
+          elif gh api "repos/${REPO}/releases/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            TODAY_EXISTS="true"
+          fi
+
+          SHOULD_RUN="true"
+          SHOULD_PUBLISH="$INPUT_PUBLISH"
+
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            if [ "$INPUT_FORCE" != "true" ] && [ -n "$LAST_TAG_SHA" ] && [ "$HEAD_SHA" = "$LAST_TAG_SHA" ]; then
+              echo "No new commits on main since last ${ROLLING} build (${LAST_TAG}); skipping."
+              SHOULD_RUN="false"
+              SHOULD_PUBLISH="false"
+            elif [ "$TODAY_EXISTS" = "true" ]; then
+              echo "::notice::Immutable dated release/tag ${RELEASE_TAG} already exists for today (UTC+8); skipping scheduled run."
+              SHOULD_RUN="false"
+              SHOULD_PUBLISH="false"
+            fi
+          else
+            if [ "$SHOULD_PUBLISH" = "true" ] && [ "$TODAY_EXISTS" = "true" ]; then
+              echo "::warning::Immutable dated release/tag ${RELEASE_TAG} already exists for today (UTC+8); downgrading to Actions artifact only to avoid GH013 immutable tag collision."
+              SHOULD_PUBLISH="false"
+            fi
+          fi
+
+          echo "should_run=${SHOULD_RUN}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "Gate decision: should_run=${SHOULD_RUN}, should_publish=${SHOULD_PUBLISH}"
+
+      - name: Sync project versions for rolling build
         if: steps.gate.outputs.should_run == 'true'
         env:
-          ROLLING: ${{ steps.gate.outputs.rolling }}
+          ROLLING: ${{ steps.meta.outputs.rolling }}
         run: |
           python3 scripts/neuro_channel.py resolve \
             --rolling "$ROLLING" \
-            --sync-files \
-            --github-output "$GITHUB_OUTPUT"
+            --dated-tag \
+            --sync-files
 
       - name: Verify Rust toolchain & install aarch64 musl target
         if: steps.gate.outputs.should_run == 'true'
@@ -189,6 +237,8 @@ jobs:
           SEMVER_VERSION: ${{ steps.meta.outputs.semver_version }}
           VERSION_CODE: ${{ steps.meta.outputs.version_code }}
           CHANNEL_CODE: ${{ steps.meta.outputs.channel_code }}
+          RELEASE_TITLE: ${{ steps.meta.outputs.release_title }}
+          SHOULD_PUBLISH: ${{ steps.gate.outputs.should_publish }}
           REPO: ${{ github.repository }}
         run: |
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
@@ -229,14 +279,26 @@ jobs:
               "credguard-probe-${SEMVER_VERSION}-release.apk" > SHA256SUMS.txt
           )
 
-          python3 scripts/neuro_channel.py notes \
-            --tag "$RELEASE_TAG" \
-            --semver "$SEMVER_VERSION" \
-            --version-code "$VERSION_CODE" \
-            --channel "$CHANNEL_CODE" \
-            --repo "$REPO" \
-            --dist-dir dist \
+          NOTES_ARGS=(
+            notes
+            --tag "$RELEASE_TAG"
+            --semver "$SEMVER_VERSION"
+            --version-code "$VERSION_CODE"
+            --channel "$CHANNEL_CODE"
+            --repo "$REPO"
+            --dist-dir dist
             --out dist/RELEASE_NOTES.md
+          )
+          if [ "$SHOULD_PUBLISH" != "true" ]; then
+            NOTES_ARGS+=(--no-attestation)
+          fi
+          python3 scripts/neuro_channel.py "${NOTES_ARGS[@]}"
+
+          {
+            echo "## ${RELEASE_TITLE}"
+            echo ""
+            cat dist/RELEASE_NOTES.md
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload rolling build artifact
         if: steps.gate.outputs.should_run == 'true'
@@ -251,17 +313,25 @@ jobs:
             dist/RELEASE_NOTES.md
           retention-days: 14
 
-      - name: Publish or refresh rolling Pre-release
-        if: >-
-          steps.gate.outputs.should_run == 'true' &&
-          (github.event_name == 'schedule' || inputs.publish_release == true)
+      - name: Attest SLSA build provenance (Sigstore / GitHub Artifact Attestations)
+        if: steps.gate.outputs.should_run == 'true' && steps.gate.outputs.should_publish == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/credguard-${{ steps.meta.outputs.semver_version }}.zip
+            dist/credguard-app-${{ steps.meta.outputs.semver_version }}-release.apk
+            dist/credguard-probe-${{ steps.meta.outputs.semver_version }}-release.apk
+
+      - name: Publish immutable dated Pre-release (Draft -> Atomic Publish)
+        if: steps.gate.outputs.should_run == 'true' && steps.gate.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ROLLING_TAG: ${{ steps.meta.outputs.release_tag }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
           SEMVER_VERSION: ${{ steps.meta.outputs.semver_version }}
           RELEASE_TITLE: ${{ steps.meta.outputs.release_title }}
           REPO: ${{ github.repository }}
         run: |
+          HEAD_SHA="$(git rev-parse HEAD)"
           ASSETS=(
             "dist/credguard-${SEMVER_VERSION}.zip"
             "dist/credguard-app-${SEMVER_VERSION}-release.apk"
@@ -269,30 +339,140 @@ jobs:
             "dist/SHA256SUMS.txt"
           )
 
-          TARGET_TAG="$ROLLING_TAG"
-          if gh release view "$ROLLING_TAG" >/dev/null 2>&1; then
-            # Attempt rolling replacement; if Immutable Releases blocks deletion, fall back to dated SemVer tag
-            if gh release delete "$ROLLING_TAG" --yes --cleanup-tag; then
-              echo "Removed previous rolling ${ROLLING_TAG} pre-release."
-            else
-              echo "::warning::Cannot replace rolling tag ${ROLLING_TAG} (likely Immutable Releases enabled); falling back to dated SemVer tag ${SEMVER_VERSION}."
-              TARGET_TAG="$SEMVER_VERSION"
-            fi
-          fi
+          # Remove any stale unpublished draft for the same dated tag (never burns an immutable tag)
+          STALE_DRAFT_IDS="$(gh api "repos/${REPO}/releases?per_page=30" \
+            --jq ".[] | select(.draft == true and .tag_name == \"${RELEASE_TAG}\") | .id" || true)"
+          for draft_id in $STALE_DRAFT_IDS; do
+            echo "Cleaning up stale unpublished draft release ${draft_id} for ${RELEASE_TAG}..."
+            gh api -X DELETE "repos/${REPO}/releases/${draft_id}" || true
+          done
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -f "$TARGET_TAG" HEAD
-          git push origin "refs/tags/${TARGET_TAG}" --force
-
-          gh release create "$TARGET_TAG" \
+          # Upload all assets into a Draft first so asset upload failures never create/burn a tag
+          gh release create "$RELEASE_TAG" \
             "${ASSETS[@]}" \
             --draft \
             --prerelease \
+            --target "$HEAD_SHA" \
             --title "$RELEASE_TITLE" \
             --notes-file dist/RELEASE_NOTES.md
 
-          gh release edit "$TARGET_TAG" \
-            --draft=false \
-            --prerelease \
-            --latest=false
+          # Resolve the numeric Draft Release ID and atomically publish via REST API
+          RELEASE_ID=""
+          for attempt in 1 2 3 4 5; do
+            RELEASE_ID="$(gh api "repos/${REPO}/releases?per_page=30" \
+              --jq ".[] | select(.draft == true and .tag_name == \"${RELEASE_TAG}\") | .id" | head -n 1 || true)"
+            if [ -n "$RELEASE_ID" ]; then
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$RELEASE_ID" ]; then
+            echo "::error::Could not locate draft release ID for ${RELEASE_TAG} after creation."
+            exit 1
+          fi
+
+          gh api -X PATCH "repos/${REPO}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -F prerelease=true \
+            -f make_latest=false \
+            --jq '{url: .html_url, tag: .tag_name, name: .name, prerelease: .prerelease, immutable: .immutable}'
+
+      - name: Prune old dated Pre-releases for this channel
+        if: steps.gate.outputs.should_run == 'true' && steps.gate.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          CHANNEL_CODE: ${{ steps.meta.outputs.channel_code }}
+          CURRENT_TAG: ${{ steps.meta.outputs.release_tag }}
+          RETENTION_COUNT: ${{ env.RETENTION_COUNT }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import urllib.parse
+
+          repo = os.environ["REPO"]
+          channel = os.environ["CHANNEL_CODE"]
+          current_tag = os.environ["CURRENT_TAG"]
+          keep = max(1, int(os.environ.get("RETENTION_COUNT", "5")))
+
+          if channel == "C":
+              tag_re = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-alpha\.0\.(\d{8})$")
+          elif channel == "M":
+              tag_re = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-alpha\.(\d{8})$")
+          else:
+              print(f"Skipping pruning for non-rolling channel [{channel}].")
+              sys.exit(0)
+
+          proc = subprocess.run(
+              ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"],
+              capture_output=True,
+              text=True,
+          )
+          if proc.returncode != 0:
+              print(f"::warning::Failed to list releases for pruning: {proc.stderr.strip()}")
+              sys.exit(0)
+
+          pages = json.loads(proc.stdout or "[]")
+          releases = [rel for page in pages for rel in (page if isinstance(page, list) else [])]
+
+          matched = []
+          for rel in releases:
+              if rel.get("draft") or not rel.get("prerelease"):
+                  continue
+              tag = (rel.get("tag_name") or "").strip()
+              m = tag_re.match(tag)
+              if not m:
+                  continue
+              sort_key = (
+                  int(m.group(1)),
+                  int(m.group(2)),
+                  int(m.group(3)),
+                  int(m.group(4)),
+                  rel.get("published_at") or rel.get("created_at") or "",
+                  int(rel.get("id") or 0),
+              )
+              matched.append((sort_key, rel))
+
+          matched.sort(key=lambda item: item[0], reverse=True)
+          to_keep = matched[:keep]
+          to_prune = matched[keep:]
+
+          print(
+              f"Channel [{channel}] dated pre-releases: total={len(matched)}, "
+              f"keeping={len(to_keep)}, pruning={len(to_prune)} (retention={keep})."
+          )
+
+          for _, rel in to_prune:
+              rel_id = rel["id"]
+              tag = rel["tag_name"]
+              if tag == current_tag:
+                  continue
+              print(f"Pruning old [{channel}] pre-release {tag} (id={rel_id})...")
+              del_rel = subprocess.run(
+                  ["gh", "api", "-X", "DELETE", f"repos/{repo}/releases/{rel_id}"],
+                  capture_output=True,
+                  text=True,
+              )
+              if del_rel.returncode != 0:
+                  print(
+                      f"::warning::Failed to delete old release {tag} (id={rel_id}): "
+                      f"{del_rel.stderr.strip()}"
+                  )
+                  continue
+
+              encoded_tag = urllib.parse.quote(tag, safe="")
+              del_tag = subprocess.run(
+                  ["gh", "api", "-X", "DELETE", f"repos/{repo}/git/refs/tags/{encoded_tag}"],
+                  capture_output=True,
+                  text=True,
+              )
+              if del_tag.returncode != 0 and "404" not in del_tag.stderr and "Reference does not exist" not in del_tag.stderr:
+                  print(
+                      f"::warning::Deleted release {tag} but failed to remove git tag ref: "
+                      f"{del_tag.stderr.strip()}"
+                  )
+          PY

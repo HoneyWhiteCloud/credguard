@@ -410,6 +410,7 @@ def resolve_release(
     channel_input: str = "auto",
     rolling: str = "",
     date_override: str = "",
+    dated_tag: bool = False,
     branch: str = "",
     dry_run: bool = False,
     repo_root: pathlib.Path = pathlib.Path("."),
@@ -445,7 +446,7 @@ def resolve_release(
         parsed = parse_semver_tag(semver_raw)
         version_code = compute_version_code(parsed)
         channel = CHANNELS[expected_ch]
-        release_tag = raw_tag if raw_tag else rolling_mode
+        release_tag = raw_tag if raw_tag else (parsed.raw if dated_tag else rolling_mode)
         return ResolvedRelease(
             release_tag=release_tag,
             semver_version=parsed.raw,
@@ -870,6 +871,40 @@ def run_self_test() -> None:
     assert r_canary.channel.code == "C"
     assert r_canary.is_prerelease and r_canary.make_latest == "false"
 
+    # 4b. Verify rolling mode with immutable dated SemVer tags (--dated-tag)
+    r_nightly_dated = resolve_release(
+        tag="",
+        rolling="nightly",
+        date_override="20261222",
+        dated_tag=True,
+        allow_git=False,
+    )
+    assert r_nightly_dated.channel.code == "M"
+    assert r_nightly_dated.release_tag == r_nightly_dated.semver_version
+    assert r_nightly_dated.release_tag.endswith("-alpha.20261222")
+    assert r_nightly_dated.is_prerelease and r_nightly_dated.make_latest == "false"
+
+    r_canary_dated = resolve_release(
+        tag="",
+        rolling="canary",
+        date_override="20261222",
+        dated_tag=True,
+        allow_git=False,
+    )
+    assert r_canary_dated.channel.code == "C"
+    assert r_canary_dated.release_tag == r_canary_dated.semver_version
+    assert r_canary_dated.release_tag.endswith("-alpha.0.20261222")
+    assert r_canary_dated.is_prerelease and r_canary_dated.make_latest == "false"
+
+    r_nightly_legacy = resolve_release(
+        tag="",
+        rolling="nightly",
+        date_override="20261222",
+        dated_tag=False,
+        allow_git=False,
+    )
+    assert r_nightly_legacy.release_tag == "nightly"
+
     # 5. Verify incompatible channel/tag pair is rejected
     try:
         resolve_release(tag="v1.2.0-beta.1", channel_input="E", allow_git=False)
@@ -899,6 +934,11 @@ def main() -> int:
     p_res.add_argument("--channel", default="auto", help="Channel override (auto|A|C|M|D|E|S|slug)")
     p_res.add_argument("--rolling", default="", help="Rolling mode (nightly|canary)")
     p_res.add_argument("--date", default="", help="Override YYYYMMDD date for rolling builds")
+    p_res.add_argument(
+        "--dated-tag",
+        action="store_true",
+        help="Use immutable dated SemVer tag (vX.Y.Z-alpha[.0].YYYYMMDD) instead of rolling tag name",
+    )
     p_res.add_argument("--branch", default="", help="Current branch name (e.g. lts/v1.0)")
     p_res.add_argument("--dry-run", action="store_true", help="Dry-run precheck mode")
     p_res.add_argument("--sync-files", action="store_true", help="Sync module.prop and Cargo.toml files")
@@ -927,6 +967,7 @@ def main() -> int:
             channel_input=args.channel,
             rolling=args.rolling,
             date_override=args.date,
+            dated_tag=args.dated_tag,
             branch=args.branch,
             dry_run=args.dry_run,
             repo_root=repo_root,

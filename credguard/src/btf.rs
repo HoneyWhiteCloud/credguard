@@ -38,9 +38,11 @@ pub struct KernelOffsets {
     pub cred_euid: u32,
     pub cred_fsuid: u32,
     pub cred_cap_permitted: Option<u32>,
+    pub cred_cap_effective: Option<u32>,
     pub cred_user_ns: Option<u32>,
     pub task_real_cred: u32,
     pub task_cred: u32,
+    pub task_seccomp: Option<u32>,
 }
 
 impl KernelOffsets {
@@ -50,7 +52,7 @@ impl KernelOffsets {
         match Self::from_btf_path(Path::new(VMLINUX_BTF_PATH)) {
             Ok(offsets) => {
                 info!(
-                    "Resolved kernel struct offsets via BTF: cred(usage=+{0}, uid=+{1}, gid=+{2}, suid=+{3}, euid=+{4}, fsuid=+{5}, cap_perm={6:?}, user_ns={7:?}), task(real_cred=+{8}, cred=+{9})",
+                    "Resolved kernel struct offsets via BTF: cred(usage=+{0}, uid=+{1}, gid=+{2}, suid=+{3}, euid=+{4}, fsuid=+{5}, cap_perm={6:?}, cap_eff={7:?}, user_ns={8:?}), task(real_cred=+{9}, cred=+{10}, seccomp={11:?})",
                     offsets.cred_usage,
                     offsets.cred_uid,
                     offsets.cred_gid,
@@ -58,9 +60,11 @@ impl KernelOffsets {
                     offsets.cred_euid,
                     offsets.cred_fsuid,
                     offsets.cred_cap_permitted,
+                    offsets.cred_cap_effective,
                     offsets.cred_user_ns,
                     offsets.task_real_cred,
-                    offsets.task_cred
+                    offsets.task_cred,
+                    offsets.task_seccomp
                 );
                 return Some(offsets);
             }
@@ -192,9 +196,11 @@ impl KernelOffsets {
             cred_euid: cred_uid + 16,
             cred_fsuid: cred_uid + 24,
             cred_cap_permitted: None,
+            cred_cap_effective: None,
             cred_user_ns: None,
             task_real_cred,
             task_cred,
+            task_seccomp: None,
         })
     }
 }
@@ -246,9 +252,11 @@ pub fn parse_vmlinux_btf(bytes: &[u8]) -> anyhow::Result<KernelOffsets> {
     let mut cred_euid = None;
     let mut cred_fsuid = None;
     let mut cred_cap_permitted = None;
+    let mut cred_cap_effective = None;
     let mut cred_user_ns = None;
     let mut task_real_cred = None;
     let mut task_cred = None;
+    let mut task_seccomp = None;
 
     let mut pos = 0usize;
     while pos < types.len() {
@@ -304,6 +312,7 @@ pub fn parse_vmlinux_btf(bytes: &[u8]) -> anyhow::Result<KernelOffsets> {
                         Some("euid") => cred_euid = Some(byte_off),
                         Some("fsuid") => cred_fsuid = Some(byte_off),
                         Some("cap_permitted") => cred_cap_permitted = Some(byte_off),
+                        Some("cap_effective") => cred_cap_effective = Some(byte_off),
                         Some("user_ns") => cred_user_ns = Some(byte_off),
                         _ => {}
                     }
@@ -325,6 +334,7 @@ pub fn parse_vmlinux_btf(bytes: &[u8]) -> anyhow::Result<KernelOffsets> {
                     match btf_str(strings, m_name_off) {
                         Some("real_cred") => task_real_cred = Some(byte_off),
                         Some("cred") => task_cred = Some(byte_off),
+                        Some("seccomp") => task_seccomp = Some(byte_off),
                         _ => {}
                     }
                 }
@@ -354,9 +364,11 @@ pub fn parse_vmlinux_btf(bytes: &[u8]) -> anyhow::Result<KernelOffsets> {
         cred_euid: cred_euid.context("BTF missing cred.euid")?,
         cred_fsuid: cred_fsuid.context("BTF missing cred.fsuid")?,
         cred_cap_permitted,
+        cred_cap_effective,
         cred_user_ns,
         task_real_cred: task_real_cred.context("BTF missing task_struct.real_cred")?,
         task_cred: task_cred.context("BTF missing task_struct.cred")?,
+        task_seccomp,
     };
 
     validate_offsets(&offsets)?;
@@ -371,11 +383,16 @@ fn validate_offsets(o: &KernelOffsets) -> anyhow::Result<()> {
         || o.cred_euid >= 256
         || o.cred_fsuid >= 256
         || o.cred_cap_permitted.is_some_and(|c| c >= 256)
+        || o.cred_cap_effective.is_some_and(|c| c >= 256)
         || o.cred_user_ns.is_some_and(|u| u >= 512)
     {
         bail!("cred field offset out of sane range: {o:?}");
     }
-    if o.task_real_cred >= 16_384 || o.task_cred >= 16_384 || o.task_real_cred == o.task_cred {
+    if o.task_real_cred >= 16_384
+        || o.task_cred >= 16_384
+        || o.task_seccomp.is_some_and(|s| s >= 16_384)
+        || o.task_real_cred == o.task_cred
+    {
         bail!("task_struct cred offset out of sane range: {o:?}");
     }
     Ok(())
@@ -434,6 +451,7 @@ mod tests {
             ("euid", cred_uid_byte_off + 16),
             ("fsuid", cred_uid_byte_off + 24),
             ("cap_permitted", cred_uid_byte_off + 44),
+            ("cap_effective", cred_uid_byte_off + 52),
             ("user_ns", cred_uid_byte_off + 128),
         ];
         types.extend_from_slice(&cred_name.to_le_bytes());
@@ -457,6 +475,7 @@ mod tests {
         let task_fields = [
             ("real_cred", task_real_cred_off),
             ("cred", task_real_cred_off + 8),
+            ("seccomp", task_real_cred_off + 320),
         ];
         types.extend_from_slice(&task_name.to_le_bytes());
         let task_info = (kflag << 31) | (BTF_KIND_STRUCT << 24) | (task_fields.len() as u32);
@@ -501,9 +520,11 @@ mod tests {
         assert_eq!(off1.cred_euid, 20);
         assert_eq!(off1.cred_fsuid, 28);
         assert_eq!(off1.cred_cap_permitted, Some(48));
+        assert_eq!(off1.cred_cap_effective, Some(56));
         assert_eq!(off1.cred_user_ns, Some(132));
         assert_eq!(off1.task_real_cred, 1920);
         assert_eq!(off1.task_cred, 1928);
+        assert_eq!(off1.task_seccomp, Some(2240));
 
         // Linux >= 6.8 / Android 16 GKI 6.12 (atomic_long_t usage => cred.uid at +8, kflag=1)
         let btf_6_12 = build_synthetic_btf(8, 1, 2176);
@@ -513,8 +534,38 @@ mod tests {
         assert_eq!(off2.cred_euid, 24);
         assert_eq!(off2.cred_fsuid, 32);
         assert_eq!(off2.cred_cap_permitted, Some(52));
+        assert_eq!(off2.cred_cap_effective, Some(60));
         assert_eq!(off2.cred_user_ns, Some(136));
         assert_eq!(off2.task_real_cred, 2176);
         assert_eq!(off2.task_cred, 2184);
+        assert_eq!(off2.task_seccomp, Some(2496));
+    }
+
+    #[test]
+    fn validate_offsets_rejects_out_of_range_cap_eff_and_seccomp() {
+        let base = KernelOffsets {
+            source: "btf",
+            cred_usage: 0,
+            cred_uid: 8,
+            cred_gid: 12,
+            cred_suid: 16,
+            cred_euid: 24,
+            cred_fsuid: 32,
+            cred_cap_permitted: Some(52),
+            cred_cap_effective: Some(60),
+            cred_user_ns: Some(136),
+            task_real_cred: 2176,
+            task_cred: 2184,
+            task_seccomp: Some(2496),
+        };
+        assert!(validate_offsets(&base).is_ok());
+
+        let mut bad_cap = base;
+        bad_cap.cred_cap_effective = Some(256);
+        assert!(validate_offsets(&bad_cap).is_err());
+
+        let mut bad_seccomp = base;
+        bad_seccomp.task_seccomp = Some(16_384);
+        assert!(validate_offsets(&bad_seccomp).is_err());
     }
 }

@@ -47,6 +47,12 @@ watch_ktls = true
 watch_privileged_exec = true
 log_all_privileged_exec = false
 
+# 是否监控非 UID 跳变的危险 Capability 提权 (cap_escalation) 与 Seccomp 过滤降级绕过 (seccomp_bypass)
+watch_cap_and_seccomp = true
+
+# 是否通过内核 inotify 实时监控 /data/adb 持久化脚本、模块配置与 Root 授权变更
+watch_adb_persistence = true
+
 # 监控受控 UID 调用的高危系统调用
 watched_syscalls = [
   "io_uring_setup",

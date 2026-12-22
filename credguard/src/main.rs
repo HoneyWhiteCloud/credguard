@@ -1,3 +1,4 @@
+mod adb_watch;
 mod btf;
 mod config;
 mod integrity;
@@ -24,15 +25,17 @@ use aya::{
     Ebpf,
 };
 use credguard_common::{
-    CredDiag, CredUidQuad, Event, EventKind, CFG_FLAG_CAP_OFF_VALID, CFG_FLAG_EMIT_RESTORATION,
-    CFG_FLAG_OFFSETS_VALID, CFG_FLAG_USER_NS_OFF_VALID, CFG_FLAG_WATCH_ISOLATED,
-    CFG_FLAG_WATCH_SHELL, CFG_FLAG_WATCH_SYSTEM, CFG_IDX_CRED_CAP_PERM_OFF, CFG_IDX_CRED_EUID_OFF,
-    CFG_IDX_CRED_FSUID_OFF, CFG_IDX_CRED_GID_OFF, CFG_IDX_CRED_SUID_OFF, CFG_IDX_CRED_UID_OFF,
-    CFG_IDX_CRED_USAGE_OFF, CFG_IDX_CRED_USER_NS_OFF, CFG_IDX_DAEMON_TGID, CFG_IDX_FLAGS,
-    CFG_IDX_TARGET_UID_MAX, CFG_IDX_TASK_CRED_OFF, CFG_IDX_TASK_REAL_CRED_OFF, CFG_IDX_UID_MAX,
-    CFG_IDX_UID_MIN, CRED_FLAG_FULL_QUAD_VALID, CRED_FLAG_REAL_CRED_DIFFERED,
-    CRED_FLAG_TID_ROOT_ORIGIN, DIAG_REASON_BAD_PTR, DIAG_REASON_BAD_UID, DIAG_REASON_BAD_USAGE,
-    DIAG_REASON_BAD_USER_NS, DIAG_REASON_READ_FAIL, MAX_COMM_LEN,
+    CredDiag, CredUidQuad, Event, EventKind, CFG_FLAG_CAP_EFF_OFF_VALID, CFG_FLAG_CAP_OFF_VALID,
+    CFG_FLAG_EMIT_RESTORATION, CFG_FLAG_OFFSETS_VALID, CFG_FLAG_SECCOMP_OFF_VALID,
+    CFG_FLAG_USER_NS_OFF_VALID, CFG_FLAG_WATCH_CAP_SECCOMP, CFG_FLAG_WATCH_ISOLATED,
+    CFG_FLAG_WATCH_SHELL, CFG_FLAG_WATCH_SYSTEM, CFG_IDX_CRED_CAP_EFF_OFF,
+    CFG_IDX_CRED_CAP_PERM_OFF, CFG_IDX_CRED_EUID_OFF, CFG_IDX_CRED_FSUID_OFF, CFG_IDX_CRED_GID_OFF,
+    CFG_IDX_CRED_SUID_OFF, CFG_IDX_CRED_UID_OFF, CFG_IDX_CRED_USAGE_OFF, CFG_IDX_CRED_USER_NS_OFF,
+    CFG_IDX_DAEMON_TGID, CFG_IDX_FLAGS, CFG_IDX_TARGET_UID_MAX, CFG_IDX_TASK_CRED_OFF,
+    CFG_IDX_TASK_REAL_CRED_OFF, CFG_IDX_TASK_SECCOMP_OFF, CFG_IDX_UID_MAX, CFG_IDX_UID_MIN,
+    CRED_FLAG_FULL_QUAD_VALID, CRED_FLAG_REAL_CRED_DIFFERED, CRED_FLAG_TID_ROOT_ORIGIN,
+    DIAG_REASON_BAD_PTR, DIAG_REASON_BAD_UID, DIAG_REASON_BAD_USAGE, DIAG_REASON_BAD_USER_NS,
+    DIAG_REASON_READ_FAIL, MAX_COMM_LEN,
 };
 use log::{error, info, warn};
 use serde::Serialize;
@@ -40,14 +43,15 @@ use tokio::io::{unix::AsyncFd, Interest};
 use tokio::signal::unix::{signal, SignalKind};
 
 use crate::{
+    adb_watch::{AdbWatchEvent, AdbWatcher},
     btf::{KernelOffsets, VMLINUX_BTF_PATH},
     config::Config,
-    integrity::{IntegrityMonitor, IntegrityViolation},
+    integrity::{IntegrityMonitor, IntegrityViolation, SysctlBaselineMonitor, SysctlViolation},
     logger::JsonlLogger,
     notify::{send_test_notification_sync, Notifier, NotifyMeta},
     procfs::ProcSnapshot,
     selinux::{read_enforce_file, SelinuxMonitor, SelinuxTransition, SELINUX_ENFORCE_PATH},
-    trust::{AllowedSessionTracker, TrustedRegistry},
+    trust::{AllowedSessionTracker, RootGrantDiff, TrustedRegistry},
 };
 
 const DEFAULT_CONFIG_PATH: &str = "/data/adb/credguard/config.toml";
@@ -228,7 +232,17 @@ struct LogRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     selinux_enforce: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    cap_old: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cap_new: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aux_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     integrity: Option<IntegrityViolation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sysctl: Option<SysctlViolation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     diag: Option<CredDiagRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -424,10 +438,33 @@ async fn main() -> anyhow::Result<()> {
         "Integrity monitor baselined {} read-only files",
         integrity.len()
     );
+    let mut sysctl_mon = SysctlBaselineMonitor::new_default();
+    info!(
+        "UMH sysctl monitor baselined {} kernel parameter paths",
+        sysctl_mon.len()
+    );
 
     for violation in integrity.poll_all() {
         log_integrity_violation(&mut logger, &mut notifier, locale, violation, None);
     }
+
+    let mut adb_watcher = if config.watch_adb_persistence {
+        match AdbWatcher::android_default() {
+            Ok(w) => {
+                info!(
+                    "Watching /data/adb persistence across {} directories",
+                    w.watched_count()
+                );
+                Some(w)
+            }
+            Err(err) => {
+                warn!("Failed to initialize /data/adb inotify watcher (continuing): {err:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     bump_memlock_rlimit();
 
@@ -463,13 +500,14 @@ async fn main() -> anyhow::Result<()> {
         tokio::time::interval(Duration::from_secs(effective_selinux_poll.max(1)));
     selinux_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let integrity_enabled = config.integrity_poll_secs > 0 && integrity.len() > 0;
+    let integrity_enabled =
+        config.integrity_poll_secs > 0 && (integrity.len() > 0 || !sysctl_mon.is_empty());
     let mut integrity_tick =
         tokio::time::interval(Duration::from_secs(config.integrity_poll_secs.max(1)));
     integrity_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     info!(
-        "CredGuard v{} {} daemon started (uid={}..{}, target<= {}, shell={}, system={}, isolated={}, enhanced={}, raw_sys_exit={}, selinux_poll={}s, auto_mgr={}, auto_root_apps={}), logging to {}",
+        "CredGuard v{} {} daemon started (uid={}..{}, target<= {}, shell={}, system={}, isolated={}, cap_seccomp={}, adb_watch={}, enhanced={}, raw_sys_exit={}, selinux_poll={}s, auto_mgr={}, auto_root_apps={}), logging to {}",
         env!("CARGO_PKG_VERSION"),
         RELEASE_CHANNEL_BADGE,
         config.uid_min,
@@ -478,6 +516,8 @@ async fn main() -> anyhow::Result<()> {
         config.watch_shell_uid,
         config.watch_system_uid,
         config.watch_isolated_uid,
+        config.watch_cap_and_seccomp,
+        adb_watcher.is_some(),
         config.enhanced_mode,
         config.effective_watch_raw_sys_exit(),
         effective_selinux_poll,
@@ -504,6 +544,24 @@ async fn main() -> anyhow::Result<()> {
                 };
                 drain_ringbuf(&mut guard, &mut ctx);
             }
+            adb_events = adb_watch::wait_optional_events(&mut adb_watcher) => {
+                for ev in adb_events {
+                    match ev {
+                        AdbWatchEvent::PersistenceTamper { path, action } => {
+                            log_root_persistence_tamper(&mut logger, &mut notifier, locale, path, action);
+                        }
+                        AdbWatchEvent::ModuleConfigChanged { path, action } => {
+                            log_module_config_changed(&mut logger, path, action);
+                        }
+                        AdbWatchEvent::TrustDbChanged { path, action: _ } => {
+                            let diffs = trusted.reload_and_diff();
+                            for diff in diffs {
+                                log_root_grant_changed(&mut logger, &mut notifier, locale, diff, Some(&path));
+                            }
+                        }
+                    }
+                }
+            }
             _ = wait_optional_tick(&mut selinux_tick, selinux_enabled) => {
                 if let Some(transition) = selinux_mon.poll() {
                     log_selinux_transition(&mut logger, &mut notifier, locale, transition);
@@ -518,6 +576,9 @@ async fn main() -> anyhow::Result<()> {
             _ = wait_optional_tick(&mut integrity_tick, integrity_enabled) => {
                 for violation in integrity.poll_all() {
                     log_integrity_violation(&mut logger, &mut notifier, locale, violation, None);
+                }
+                for violation in sysctl_mon.poll_all() {
+                    log_umh_tamper(&mut logger, &mut notifier, locale, violation);
                 }
             }
             _ = tokio::signal::ctrl_c() => {
@@ -552,10 +613,19 @@ fn configure_bpf_flags(
     if config.emit_uid_restoration {
         flags |= CFG_FLAG_EMIT_RESTORATION;
     }
+    if config.watch_cap_and_seccomp {
+        flags |= CFG_FLAG_WATCH_CAP_SECCOMP;
+    }
     if let Some(off) = offsets {
         flags |= CFG_FLAG_OFFSETS_VALID;
         if off.cred_cap_permitted.is_some() {
             flags |= CFG_FLAG_CAP_OFF_VALID;
+        }
+        if off.cred_cap_effective.is_some() {
+            flags |= CFG_FLAG_CAP_EFF_OFF_VALID;
+        }
+        if off.task_seccomp.is_some() {
+            flags |= CFG_FLAG_SECCOMP_OFF_VALID;
         }
         if off.cred_user_ns.is_some() {
             flags |= CFG_FLAG_USER_NS_OFF_VALID;
@@ -618,6 +688,16 @@ fn configure_bpf_flags(
         cfg_map
             .set(CFG_IDX_CRED_USER_NS_OFF, &off.cred_user_ns.unwrap_or(0), 0)
             .context("failed to write CONFIG[cred_user_ns_off]")?;
+        cfg_map
+            .set(
+                CFG_IDX_CRED_CAP_EFF_OFF,
+                &off.cred_cap_effective.unwrap_or(0),
+                0,
+            )
+            .context("failed to write CONFIG[cred_cap_eff_off]")?;
+        cfg_map
+            .set(CFG_IDX_TASK_SECCOMP_OFF, &off.task_seccomp.unwrap_or(0), 0)
+            .context("failed to write CONFIG[task_seccomp_off]")?;
     }
     Ok(())
 }
@@ -710,6 +790,8 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
         kind,
         EventKind::UidEscalation
             | EventKind::CommitCreds
+            | EventKind::CapEscalation
+            | EventKind::SeccompBypass
             | EventKind::UidRestoration
             | EventKind::InvalidCredRead
             | EventKind::ModuleLoad
@@ -779,7 +861,12 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
             matched_rule: None,
             suppressed_repeats: (skipped > 0).then_some(skipped),
             selinux_enforce: None,
+            cap_old: None,
+            cap_new: None,
+            target_pid: None,
+            aux_path: None,
             integrity: None,
+            sysctl: None,
             diag: Some(diag_rec),
             proc: Some(snapshot),
         };
@@ -791,6 +878,8 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
 
     let mut reason = None;
     let mut selinux_enforce = None;
+    let mut cap_old = None;
+    let mut cap_new = None;
     let mut allow_source: Option<&'static str> = None;
     let mut matched_rule: Option<String> = None;
 
@@ -834,6 +923,14 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
             *ctx.pending_selinux_check =
                 Some(tokio::time::Instant::now() + Duration::from_millis(250));
         }
+        EventKind::CapEscalation => {
+            reason = Some("dangerous_cap_gained");
+            cap_old = Some(format!("0x{:016x}", event.diag.regs[0]));
+            cap_new = Some(format!("0x{:016x}", event.diag.regs[1]));
+        }
+        EventKind::SeccompBypass => {
+            reason = Some("seccomp_filter_disabled");
+        }
         _ => {}
     }
 
@@ -849,6 +946,9 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
             None
         }
     });
+    for diff in ctx.trusted.take_root_grant_diffs() {
+        log_root_grant_changed(ctx.logger, ctx.notifier, ctx.locale, diff, None);
+    }
 
     // Silently ignore CredGuard control app's own routine polling & su commands so opening or
     // refreshing the UI never floods `events.jsonl`.
@@ -866,7 +966,13 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
             }
             allow_source = Some("cred_restoration_policy");
             matched_rule = Some(rule.name.clone());
-        } else if matches!(kind, EventKind::UidEscalation | EventKind::CommitCreds) {
+        } else if matches!(
+            kind,
+            EventKind::UidEscalation
+                | EventKind::CommitCreds
+                | EventKind::CapEscalation
+                | EventKind::SeccompBypass
+        ) {
             allow_source = trusted_src.or_else(|| {
                 ctx.config
                     .is_allowed(kind, event.old_uid, &comm, snapshot.exe.as_deref())
@@ -929,8 +1035,16 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
 
     let event_id = ctx.logger.next_event_id();
     if !suppressed {
-        let (title, body, mut meta) =
-            format_event_notification(ctx.locale, kind, reason, &event, &comm, &snapshot);
+        let (title, body, mut meta) = format_event_notification(
+            ctx.locale,
+            kind,
+            reason,
+            &event,
+            &comm,
+            &snapshot,
+            cap_old.as_deref(),
+            cap_new.as_deref(),
+        );
         meta.event_id = Some(event_id.clone());
         ctx.notifier
             .notify(kind.as_str(), severity, title, body, meta);
@@ -963,7 +1077,12 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
         matched_rule,
         suppressed_repeats: (skipped > 0).then_some(skipped),
         selinux_enforce,
+        cap_old,
+        cap_new,
+        target_pid: None,
+        aux_path: None,
         integrity: None,
+        sysctl: None,
         diag: None,
         proc: Some(snapshot),
     };
@@ -990,6 +1109,7 @@ fn test_notification_text(locale: LocaleKind) -> (&'static str, &'static str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_event_notification(
     locale: LocaleKind,
     kind: EventKind,
@@ -997,6 +1117,8 @@ fn format_event_notification(
     event: &Event,
     comm: &str,
     snapshot: &ProcSnapshot,
+    cap_old: Option<&str>,
+    cap_new: Option<&str>,
 ) -> (String, String, NotifyMeta) {
     let exe = snapshot.exe.as_deref().unwrap_or(comm);
     let title = match (locale, kind) {
@@ -1016,6 +1138,42 @@ fn format_event_notification(
             format!(
                 "CredGuard Critical: Privilege escalation ({} -> {})",
                 event.old_uid, event.new_uid
+            )
+        }
+        (LocaleKind::ZhCn, EventKind::CapEscalation) => {
+            format!(
+                "CredGuard 高危告警: 非 UID 能力提权 (UID {})",
+                event.old_uid
+            )
+        }
+        (LocaleKind::ZhTw, EventKind::CapEscalation) => {
+            format!(
+                "CredGuard 高危告警: 非 UID 能力權限提升 (UID {})",
+                event.old_uid
+            )
+        }
+        (LocaleKind::En, EventKind::CapEscalation) => {
+            format!(
+                "CredGuard Critical: Capability escalation (UID {})",
+                event.old_uid
+            )
+        }
+        (LocaleKind::ZhCn, EventKind::SeccompBypass) => {
+            format!(
+                "CredGuard 高危告警: Seccomp 过滤被绕过 (UID {})",
+                event.old_uid
+            )
+        }
+        (LocaleKind::ZhTw, EventKind::SeccompBypass) => {
+            format!(
+                "CredGuard 高危告警: Seccomp 過濾遭繞過 (UID {})",
+                event.old_uid
+            )
+        }
+        (LocaleKind::En, EventKind::SeccompBypass) => {
+            format!(
+                "CredGuard Critical: Seccomp filter bypassed (UID {})",
+                event.old_uid
             )
         }
         (LocaleKind::ZhCn, EventKind::ModuleLoad) => "CredGuard 高危告警: 内核模块加载".to_string(),
@@ -1072,8 +1230,12 @@ fn format_event_notification(
         .as_ref()
         .map(|f| format!(" | fd={f}"))
         .unwrap_or_default();
+    let cap_hint = match (cap_old, cap_new) {
+        (Some(old), Some(new)) => format!(" | cap={old}->{new}"),
+        _ => String::new(),
+    };
     let body = format!(
-        "PID {} ({comm}) UID {}->{} | exe={exe}{fd_hint}",
+        "PID {} ({comm}) UID {}->{} | exe={exe}{cap_hint}{fd_hint}",
         event.pid, event.old_uid, event.new_uid
     );
     let meta = NotifyMeta {
@@ -1156,12 +1318,319 @@ fn log_selinux_transition(
         matched_rule: None,
         suppressed_repeats: None,
         selinux_enforce: None,
+        cap_old: None,
+        cap_new: None,
+        target_pid: None,
+        aux_path: None,
         integrity: None,
+        sysctl: None,
         diag: None,
         proc: None,
     };
     if let Err(err) = logger.write_record(&record) {
         error!("Failed to write SELinux transition record: {err}");
+    }
+}
+
+fn log_umh_tamper(
+    logger: &mut JsonlLogger,
+    notifier: &mut Notifier,
+    locale: LocaleKind,
+    violation: SysctlViolation,
+) {
+    warn!(
+        "ALERT [usermodehelper_tamper] path={} expected={:?} actual={:?}",
+        violation.path, violation.expected_value, violation.actual_value
+    );
+    let event_id = logger.next_event_id();
+    let (title, body) = match locale {
+        LocaleKind::ZhCn => (
+            format!(
+                "CredGuard 高危告警: UMH 内核参数被篡改 ({})",
+                violation.path
+            ),
+            format!(
+                "偏离基线: {} -> {}",
+                violation.expected_value, violation.actual_value
+            ),
+        ),
+        LocaleKind::ZhTw => (
+            format!(
+                "CredGuard 高危告警: UMH 核心參數遭竄改 ({})",
+                violation.path
+            ),
+            format!(
+                "偏離基線: {} -> {}",
+                violation.expected_value, violation.actual_value
+            ),
+        ),
+        LocaleKind::En => (
+            format!(
+                "CredGuard Critical: Usermodehelper sysctl tampered ({})",
+                violation.path
+            ),
+            format!(
+                "Baseline mismatch: {} -> {}",
+                violation.expected_value, violation.actual_value
+            ),
+        ),
+    };
+    notifier.notify(
+        "usermodehelper_tamper",
+        "critical",
+        title,
+        body,
+        NotifyMeta {
+            reason: Some("sysctl_umh_changed".to_string()),
+            extra_path: Some(violation.path.clone()),
+            event_id: Some(event_id.clone()),
+            ..Default::default()
+        },
+    );
+    let record = LogRecord {
+        event_id: Some(event_id),
+        unix_ts_ms: unix_ts_ms(),
+        ktime_ns: None,
+        severity: "critical",
+        event: "usermodehelper_tamper",
+        reason: Some("sysctl_umh_changed"),
+        pid: None,
+        tid: None,
+        old_uid: None,
+        new_uid: None,
+        old_cred: None,
+        new_cred: None,
+        real_cred_uid: None,
+        cred_overridden: None,
+        tid_root_origin: None,
+        gid: None,
+        comm: None,
+        suppressed: false,
+        allow_source: None,
+        matched_rule: None,
+        suppressed_repeats: None,
+        selinux_enforce: None,
+        cap_old: None,
+        cap_new: None,
+        target_pid: None,
+        aux_path: Some(violation.path.clone()),
+        integrity: None,
+        sysctl: Some(violation),
+        diag: None,
+        proc: None,
+    };
+    if let Err(err) = logger.write_record(&record) {
+        error!("Failed to write UMH tamper record: {err}");
+    }
+}
+
+fn log_root_persistence_tamper(
+    logger: &mut JsonlLogger,
+    notifier: &mut Notifier,
+    locale: LocaleKind,
+    path: String,
+    action: &'static str,
+) {
+    warn!("ALERT [root_persistence_tamper] action={action} path={path}");
+    let event_id = logger.next_event_id();
+    let (title, body) = match locale {
+        LocaleKind::ZhCn => (
+            "CredGuard 高危告警: /data/adb Root 持久化配置被修改".to_string(),
+            format!("操作={action} | 路径={path}"),
+        ),
+        LocaleKind::ZhTw => (
+            "CredGuard 高危告警: /data/adb Root 持久化設定遭修改".to_string(),
+            format!("操作={action} | 路徑={path}"),
+        ),
+        LocaleKind::En => (
+            "CredGuard Critical: /data/adb Root persistence tampered".to_string(),
+            format!("action={action} | path={path}"),
+        ),
+    };
+    notifier.notify(
+        "root_persistence_tamper",
+        "critical",
+        title,
+        body,
+        NotifyMeta {
+            reason: Some(action.to_string()),
+            extra_path: Some(path.clone()),
+            event_id: Some(event_id.clone()),
+            ..Default::default()
+        },
+    );
+    let record = LogRecord {
+        event_id: Some(event_id),
+        unix_ts_ms: unix_ts_ms(),
+        ktime_ns: None,
+        severity: "critical",
+        event: "root_persistence_tamper",
+        reason: Some(action),
+        pid: None,
+        tid: None,
+        old_uid: None,
+        new_uid: None,
+        old_cred: None,
+        new_cred: None,
+        real_cred_uid: None,
+        cred_overridden: None,
+        tid_root_origin: None,
+        gid: None,
+        comm: None,
+        suppressed: false,
+        allow_source: None,
+        matched_rule: None,
+        suppressed_repeats: None,
+        selinux_enforce: None,
+        cap_old: None,
+        cap_new: None,
+        target_pid: None,
+        aux_path: Some(path),
+        integrity: None,
+        sysctl: None,
+        diag: None,
+        proc: None,
+    };
+    if let Err(err) = logger.write_record(&record) {
+        error!("Failed to write root persistence tamper record: {err}");
+    }
+}
+
+fn log_module_config_changed(logger: &mut JsonlLogger, path: String, action: &'static str) {
+    info!("AUDIT [module_config_changed] action={action} path={path}");
+    let record = LogRecord {
+        event_id: Some(logger.next_event_id()),
+        unix_ts_ms: unix_ts_ms(),
+        ktime_ns: None,
+        severity: "info",
+        event: "module_config_changed",
+        reason: Some(action),
+        pid: None,
+        tid: None,
+        old_uid: None,
+        new_uid: None,
+        old_cred: None,
+        new_cred: None,
+        real_cred_uid: None,
+        cred_overridden: None,
+        tid_root_origin: None,
+        gid: None,
+        comm: None,
+        suppressed: false,
+        allow_source: None,
+        matched_rule: None,
+        suppressed_repeats: None,
+        selinux_enforce: None,
+        cap_old: None,
+        cap_new: None,
+        target_pid: None,
+        aux_path: Some(path),
+        integrity: None,
+        sysctl: None,
+        diag: None,
+        proc: None,
+    };
+    if let Err(err) = logger.write_record(&record) {
+        error!("Failed to write module config change record: {err}");
+    }
+}
+
+fn log_root_grant_changed(
+    logger: &mut JsonlLogger,
+    notifier: &mut Notifier,
+    locale: LocaleKind,
+    diff: RootGrantDiff,
+    trigger_path: Option<&str>,
+) {
+    warn!(
+        "WARN [root_grant_changed] app_id={} pkg={} source={} trigger={:?}",
+        diff.app_id, diff.package, diff.source, trigger_path
+    );
+    let event_id = logger.next_event_id();
+    let (title, body) = match locale {
+        LocaleKind::ZhCn => (
+            format!("CredGuard 审计告警: 新增 Root 授权 ({})", diff.package),
+            format!(
+                "UID {} 新增至白名单 ({}){}",
+                diff.app_id,
+                diff.source,
+                trigger_path
+                    .map(|p| format!(" | path={p}"))
+                    .unwrap_or_default()
+            ),
+        ),
+        LocaleKind::ZhTw => (
+            format!("CredGuard 稽核告警: 新增 Root 授權 ({})", diff.package),
+            format!(
+                "UID {} 新增至白名單 ({}){}",
+                diff.app_id,
+                diff.source,
+                trigger_path
+                    .map(|p| format!(" | path={p}"))
+                    .unwrap_or_default()
+            ),
+        ),
+        LocaleKind::En => (
+            format!("CredGuard Audit: New Root grant ({})", diff.package),
+            format!(
+                "UID {} added via {}{}",
+                diff.app_id,
+                diff.source,
+                trigger_path
+                    .map(|p| format!(" | path={p}"))
+                    .unwrap_or_default()
+            ),
+        ),
+    };
+    notifier.notify(
+        "root_grant_changed",
+        "warn",
+        title,
+        body,
+        NotifyMeta {
+            reason: Some(diff.source.to_string()),
+            old_uid: Some(diff.app_id),
+            new_uid: Some(0),
+            comm: Some(diff.package.clone()),
+            extra_path: trigger_path.map(String::from),
+            event_id: Some(event_id.clone()),
+            ..Default::default()
+        },
+    );
+    let record = LogRecord {
+        event_id: Some(event_id),
+        unix_ts_ms: unix_ts_ms(),
+        ktime_ns: None,
+        severity: "warn",
+        event: "root_grant_changed",
+        reason: Some(diff.source),
+        pid: None,
+        tid: None,
+        old_uid: Some(diff.app_id),
+        new_uid: Some(0),
+        old_cred: None,
+        new_cred: None,
+        real_cred_uid: None,
+        cred_overridden: None,
+        tid_root_origin: None,
+        gid: None,
+        comm: Some(diff.package),
+        suppressed: false,
+        allow_source: None,
+        matched_rule: None,
+        suppressed_repeats: None,
+        selinux_enforce: None,
+        cap_old: None,
+        cap_new: None,
+        target_pid: None,
+        aux_path: trigger_path.map(String::from),
+        integrity: None,
+        sysctl: None,
+        diag: None,
+        proc: None,
+    };
+    if let Err(err) = logger.write_record(&record) {
+        error!("Failed to write root grant diff record: {err}");
     }
 }
 
@@ -1232,7 +1701,12 @@ fn log_integrity_violation(
         matched_rule: None,
         suppressed_repeats: None,
         selinux_enforce: None,
+        cap_old: None,
+        cap_new: None,
+        target_pid: None,
+        aux_path: None,
         integrity: Some(violation),
+        sysctl: None,
         diag: None,
         proc: None,
     };
@@ -1472,15 +1946,17 @@ fn print_env_report() {
     );
     match KernelOffsets::from_btf_path(Path::new(VMLINUX_BTF_PATH)) {
         Ok(off) => println!(
-            "btf_offsets: ok (cred.usage=+{0}, cred.uid=+{1}, cred.suid=+{2}, cred.euid=+{3}, cred.fsuid=+{4}, cred.user_ns={5:?}, task.real_cred=+{6}, task.cred=+{7})",
+            "btf_offsets: ok (cred.usage=+{0}, cred.uid=+{1}, cred.suid=+{2}, cred.euid=+{3}, cred.fsuid=+{4}, cred.cap_eff={5:?}, cred.user_ns={6:?}, task.real_cred=+{7}, task.cred=+{8}, task.seccomp={9:?})",
             off.cred_usage,
             off.cred_uid,
             off.cred_suid,
             off.cred_euid,
             off.cred_fsuid,
+            off.cred_cap_effective,
             off.cred_user_ns,
             off.task_real_cred,
-            off.task_cred
+            off.task_cred,
+            off.task_seccomp
         ),
         Err(err) => println!("btf_offsets: unavailable ({err})"),
     }
@@ -1506,18 +1982,18 @@ mod tests {
         comm[..7].copy_from_slice(b"exploit");
 
         for i in 0..5 {
-            assert!(matches!(
-                limiter.check(
-                    EventKind::ModuleLoad,
-                    1234,
-                    10_000,
-                    comm,
-                    t0 + Duration::from_secs(i)
-                ),
-                RateLimitOutcome::Emit {
-                    skipped_since_last: 0
-                }
-            ));
+            for kind in [
+                EventKind::ModuleLoad,
+                EventKind::CapEscalation,
+                EventKind::SeccompBypass,
+            ] {
+                assert!(matches!(
+                    limiter.check(kind, 1234, 10_000, comm, t0 + Duration::from_secs(i)),
+                    RateLimitOutcome::Emit {
+                        skipped_since_last: 0
+                    }
+                ));
+            }
         }
 
         for kind in [EventKind::SyscallPtrace, EventKind::KtlsAttach] {
@@ -1603,5 +2079,88 @@ mod tests {
             ]
         );
         assert_eq!(rec.read_err, -14);
+    }
+
+    #[test]
+    fn log_record_serializes_p0_aux_fields_when_present() {
+        let rec = LogRecord {
+            event_id: Some("1a-1".to_string()),
+            unix_ts_ms: 1_700_000_000_000,
+            ktime_ns: Some(1234),
+            severity: "critical",
+            event: EventKind::CapEscalation.as_str(),
+            reason: Some("dangerous_cap_gained"),
+            pid: Some(4242),
+            tid: Some(4242),
+            old_uid: Some(10_450),
+            new_uid: Some(10_450),
+            old_cred: None,
+            new_cred: None,
+            real_cred_uid: None,
+            cred_overridden: None,
+            tid_root_origin: None,
+            gid: Some(10_450),
+            comm: Some("exploit".to_string()),
+            suppressed: false,
+            allow_source: None,
+            matched_rule: None,
+            suppressed_repeats: None,
+            selinux_enforce: None,
+            cap_old: Some("0x0000000000000000".to_string()),
+            cap_new: Some("0x0000008000200000".to_string()),
+            target_pid: None,
+            aux_path: Some("/data/adb/service.d/evil.sh".to_string()),
+            integrity: None,
+            sysctl: None,
+            diag: None,
+            proc: None,
+        };
+        let encoded = serde_json::to_value(&rec).unwrap();
+        assert_eq!(encoded["event"], "cap_escalation");
+        assert_eq!(encoded["cap_old"], "0x0000000000000000");
+        assert_eq!(encoded["cap_new"], "0x0000008000200000");
+        assert_eq!(encoded["aux_path"], "/data/adb/service.d/evil.sh");
+        assert!(encoded.get("target_pid").is_none());
+
+        let cfg_rec = LogRecord {
+            event_id: Some("1a-2".to_string()),
+            unix_ts_ms: 1_700_000_000_001,
+            ktime_ns: None,
+            severity: "info",
+            event: "module_config_changed",
+            reason: Some("modified"),
+            pid: None,
+            tid: None,
+            old_uid: None,
+            new_uid: None,
+            old_cred: None,
+            new_cred: None,
+            real_cred_uid: None,
+            cred_overridden: None,
+            tid_root_origin: None,
+            gid: None,
+            comm: None,
+            suppressed: false,
+            allow_source: None,
+            matched_rule: None,
+            suppressed_repeats: None,
+            selinux_enforce: None,
+            cap_old: None,
+            cap_new: None,
+            target_pid: None,
+            aux_path: Some("/data/adb/modules/zygisksu/module.prop".to_string()),
+            integrity: None,
+            sysctl: None,
+            diag: None,
+            proc: None,
+        };
+        let cfg_encoded = serde_json::to_value(&cfg_rec).unwrap();
+        assert_eq!(cfg_encoded["severity"], "info");
+        assert_eq!(cfg_encoded["event"], "module_config_changed");
+        assert_eq!(cfg_encoded["reason"], "modified");
+        assert_eq!(
+            cfg_encoded["aux_path"],
+            "/data/adb/modules/zygisksu/module.prop"
+        );
     }
 }

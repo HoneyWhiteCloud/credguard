@@ -18,16 +18,18 @@ use aya_ebpf::{
     programs::{ProbeContext, TracePointContext},
 };
 use credguard_common::{
-    classify_cred_transition, CredTransitionDecision, CredTransitionInput, CredUidQuad, Event,
-    EventKind, UidFilter, AID_USER_OFFSET, CAP_SETUID_BIT, CFG_FLAG_CAP_OFF_VALID,
-    CFG_FLAG_OFFSETS_VALID, CFG_FLAG_USER_NS_OFF_VALID, CFG_IDX_CRED_CAP_PERM_OFF,
-    CFG_IDX_CRED_EUID_OFF, CFG_IDX_CRED_FSUID_OFF, CFG_IDX_CRED_GID_OFF, CFG_IDX_CRED_SUID_OFF,
-    CFG_IDX_CRED_UID_OFF, CFG_IDX_CRED_USAGE_OFF, CFG_IDX_CRED_USER_NS_OFF, CFG_IDX_DAEMON_TGID,
-    CFG_IDX_FLAGS, CFG_IDX_TARGET_UID_MAX, CFG_IDX_TASK_CRED_OFF, CFG_IDX_TASK_REAL_CRED_OFF,
-    CFG_IDX_UID_MAX, CFG_IDX_UID_MIN, CFG_LEN, CRED_FLAG_FULL_QUAD_VALID,
+    classify_cap_escalation, classify_cred_transition, classify_seccomp_bypass, CapEscalationInput,
+    CredTransitionDecision, CredTransitionInput, CredUidQuad, Event, EventKind, SeccompBypassInput,
+    UidFilter, AID_USER_OFFSET, CAP_SETUID_BIT, CFG_FLAG_CAP_EFF_OFF_VALID, CFG_FLAG_CAP_OFF_VALID,
+    CFG_FLAG_OFFSETS_VALID, CFG_FLAG_SECCOMP_OFF_VALID, CFG_FLAG_USER_NS_OFF_VALID,
+    CFG_IDX_CRED_CAP_EFF_OFF, CFG_IDX_CRED_CAP_PERM_OFF, CFG_IDX_CRED_EUID_OFF,
+    CFG_IDX_CRED_FSUID_OFF, CFG_IDX_CRED_GID_OFF, CFG_IDX_CRED_SUID_OFF, CFG_IDX_CRED_UID_OFF,
+    CFG_IDX_CRED_USAGE_OFF, CFG_IDX_CRED_USER_NS_OFF, CFG_IDX_DAEMON_TGID, CFG_IDX_FLAGS,
+    CFG_IDX_TARGET_UID_MAX, CFG_IDX_TASK_CRED_OFF, CFG_IDX_TASK_REAL_CRED_OFF,
+    CFG_IDX_TASK_SECCOMP_OFF, CFG_IDX_UID_MAX, CFG_IDX_UID_MIN, CFG_LEN, CRED_FLAG_FULL_QUAD_VALID,
     CRED_FLAG_REAL_CRED_DIFFERED, CRED_FLAG_TID_ROOT_ORIGIN, DIAG_REASON_BAD_PTR,
     DIAG_REASON_BAD_UID, DIAG_REASON_BAD_USAGE, DIAG_REASON_BAD_USER_NS, DIAG_REASON_READ_FAIL,
-    MAX_COMM_LEN, MAX_SANE_CRED_USAGE,
+    MAX_COMM_LEN, MAX_SANE_CRED_USAGE, SECCOMP_MODE_DISABLED, SECCOMP_MODE_FILTER,
 };
 
 #[link_section = "license"]
@@ -49,18 +51,35 @@ struct TidCredState {
     had_root_origin: u32,
     drop_ts_ns: u64,
     last_restoration_emit_ns: u64,
+    last_cap_eff: u64,
+    seccomp_armed: u32,
+    cap_seeded: u32,
 }
 
 impl TidCredState {
     #[inline(always)]
-    const fn seeded(last_quad: CredUidQuad, real_uid: u32) -> Self {
+    const fn seeded(
+        last_quad: CredUidQuad,
+        real_uid: u32,
+        last_cap_eff: u64,
+        cap_seeded: u32,
+        seccomp_armed: u32,
+    ) -> Self {
         Self {
             last_quad,
             real_uid,
             had_root_origin: 0,
             drop_ts_ns: 0,
             last_restoration_emit_ns: 0,
+            last_cap_eff,
+            seccomp_armed,
+            cap_seeded,
         }
+    }
+
+    #[inline(always)]
+    const fn seeded_basic(last_quad: CredUidQuad, real_uid: u32) -> Self {
+        Self::seeded(last_quad, real_uid, 0, 0, 0)
     }
 }
 
@@ -68,6 +87,8 @@ impl TidCredState {
 struct KernelCredOffsets {
     valid: bool,
     cap_valid: bool,
+    cap_eff_valid: bool,
+    seccomp_valid: bool,
     user_ns_valid: bool,
     cred_usage: u64,
     cred_uid: u64,
@@ -76,9 +97,11 @@ struct KernelCredOffsets {
     cred_euid: u64,
     cred_fsuid: u64,
     cred_cap_perm: u64,
+    cred_cap_eff: u64,
     cred_user_ns: u64,
     task_real_cred: u64,
     task_cred: u64,
+    task_seccomp: u64,
 }
 
 struct EmitArgs {
@@ -91,6 +114,7 @@ struct EmitArgs {
     new_cred: CredUidQuad,
     real_cred_uid: u32,
     cred_flags: u32,
+    aux_regs: [u64; 4],
 }
 
 #[map]
@@ -141,10 +165,14 @@ fn load_uid_filter() -> UidFilter {
 fn load_offsets(flags: u32) -> KernelCredOffsets {
     let valid = (flags & CFG_FLAG_OFFSETS_VALID) != 0;
     let cap_valid = valid && (flags & CFG_FLAG_CAP_OFF_VALID) != 0;
+    let cap_eff_valid = valid && (flags & CFG_FLAG_CAP_EFF_OFF_VALID) != 0;
+    let seccomp_valid = valid && (flags & CFG_FLAG_SECCOMP_OFF_VALID) != 0;
     let user_ns_valid = valid && (flags & CFG_FLAG_USER_NS_OFF_VALID) != 0;
     KernelCredOffsets {
         valid,
         cap_valid,
+        cap_eff_valid,
+        seccomp_valid,
         user_ns_valid,
         cred_usage: CONFIG.get(CFG_IDX_CRED_USAGE_OFF).copied().unwrap_or(0) as u64,
         cred_uid: CONFIG.get(CFG_IDX_CRED_UID_OFF).copied().unwrap_or(0) as u64,
@@ -153,9 +181,11 @@ fn load_offsets(flags: u32) -> KernelCredOffsets {
         cred_euid: CONFIG.get(CFG_IDX_CRED_EUID_OFF).copied().unwrap_or(0) as u64,
         cred_fsuid: CONFIG.get(CFG_IDX_CRED_FSUID_OFF).copied().unwrap_or(0) as u64,
         cred_cap_perm: CONFIG.get(CFG_IDX_CRED_CAP_PERM_OFF).copied().unwrap_or(0) as u64,
+        cred_cap_eff: CONFIG.get(CFG_IDX_CRED_CAP_EFF_OFF).copied().unwrap_or(0) as u64,
         cred_user_ns: CONFIG.get(CFG_IDX_CRED_USER_NS_OFF).copied().unwrap_or(0) as u64,
         task_real_cred: CONFIG.get(CFG_IDX_TASK_REAL_CRED_OFF).copied().unwrap_or(0) as u64,
         task_cred: CONFIG.get(CFG_IDX_TASK_CRED_OFF).copied().unwrap_or(0) as u64,
+        task_seccomp: CONFIG.get(CFG_IDX_TASK_SECCOMP_OFF).copied().unwrap_or(0) as u64,
     }
 }
 
@@ -219,6 +249,26 @@ fn read_cred_fields(
 }
 
 #[inline(always)]
+fn read_cap_effective(cred_ptr: u64, off: &KernelCredOffsets) -> Option<u64> {
+    if !off.cap_eff_valid || cred_ptr == 0 {
+        return None;
+    }
+    unsafe { bpf_probe_read_kernel::<u64>((cred_ptr + off.cred_cap_eff) as *const u64) }.ok()
+}
+
+#[inline(always)]
+fn read_task_seccomp_mode(off: &KernelCredOffsets) -> Option<u32> {
+    if !off.seccomp_valid {
+        return None;
+    }
+    let task = unsafe { bpf_get_current_task() };
+    if task == 0 {
+        return None;
+    }
+    unsafe { bpf_probe_read_kernel::<u32>((task + off.task_seccomp) as *const u32) }.ok()
+}
+
+#[inline(always)]
 fn read_task_cred_ptrs(off: &KernelCredOffsets) -> Option<(u64, u64)> {
     let task = unsafe { bpf_get_current_task() };
     if task == 0 {
@@ -275,10 +325,10 @@ fn emit_event_with_creds(args: &EmitArgs) {
         write_volatile(addr_of_mut!((*ptr).diag.old_user_ns), 0);
         write_volatile(addr_of_mut!((*ptr).diag.new_user_ns), 0);
         write_volatile(addr_of_mut!((*ptr).diag.new_usage), 0);
-        write_volatile(addr_of_mut!((*ptr).diag.regs[0]), 0);
-        write_volatile(addr_of_mut!((*ptr).diag.regs[1]), 0);
-        write_volatile(addr_of_mut!((*ptr).diag.regs[2]), 0);
-        write_volatile(addr_of_mut!((*ptr).diag.regs[3]), 0);
+        write_volatile(addr_of_mut!((*ptr).diag.regs[0]), args.aux_regs[0]);
+        write_volatile(addr_of_mut!((*ptr).diag.regs[1]), args.aux_regs[1]);
+        write_volatile(addr_of_mut!((*ptr).diag.regs[2]), args.aux_regs[2]);
+        write_volatile(addr_of_mut!((*ptr).diag.regs[3]), args.aux_regs[3]);
         write_volatile(addr_of_mut!((*ptr).diag.diag_reason), 0);
         write_volatile(addr_of_mut!((*ptr).diag.read_err), 0);
     }
@@ -383,7 +433,75 @@ fn emit_current(kind: EventKind) {
         new_cred: quad,
         real_cred_uid: uid,
         cred_flags: 0,
+        aux_regs: [0; 4],
     });
+}
+
+#[inline(always)]
+fn check_seccomp_bypass_on_syscall(
+    filter: &UidFilter,
+    pid_tgid: u64,
+    uid: u32,
+    gid: u32,
+    quad: CredUidQuad,
+) {
+    if !filter.watch_cap_seccomp() || (uid % AID_USER_OFFSET) <= filter.target_uid_max {
+        return;
+    }
+    let off = load_offsets(filter.flags);
+    let Some(mode) = read_task_seccomp_mode(&off) else {
+        return;
+    };
+    let tid = pid_tgid as u32;
+    let prev = unsafe { TID_STATE.get(&tid).copied() };
+    match prev {
+        Some(mut st) => {
+            if st.seccomp_armed != 0 && mode == SECCOMP_MODE_DISABLED {
+                let ts_ns = unsafe { bpf_ktime_get_ns() };
+                let tid_origin = st.had_root_origin != 0
+                    && ts_ns.saturating_sub(st.drop_ts_ns) <= ROOT_ORIGIN_TTL_NS;
+                if let Some(source_uid) = classify_seccomp_bypass(
+                    filter,
+                    &SeccompBypassInput {
+                        quad,
+                        real_cred_uid: uid,
+                        tid_had_root_origin: tid_origin,
+                        was_seccomp_armed: true,
+                        cur_seccomp_mode: mode,
+                    },
+                ) {
+                    emit_event_with_creds(&EmitArgs {
+                        kind: EventKind::SeccompBypass,
+                        old_uid: source_uid,
+                        new_uid: source_uid,
+                        gid,
+                        pid_tgid,
+                        old_cred: quad,
+                        new_cred: quad,
+                        real_cred_uid: uid,
+                        cred_flags: 0,
+                        aux_regs: [
+                            SECCOMP_MODE_FILTER as u64,
+                            SECCOMP_MODE_DISABLED as u64,
+                            0,
+                            0,
+                        ],
+                    });
+                }
+                st.seccomp_armed = 0;
+                let _ = TID_STATE.insert(&tid, &st, 0);
+            } else if st.seccomp_armed == 0 && mode == SECCOMP_MODE_FILTER && !quad.has_uid_zero() {
+                st.seccomp_armed = 1;
+                let _ = TID_STATE.insert(&tid, &st, 0);
+            }
+        }
+        None => {
+            if mode == SECCOMP_MODE_FILTER && !quad.has_uid_zero() {
+                let seed = TidCredState::seeded(quad, uid, 0, 0, 1);
+                let _ = TID_STATE.insert(&tid, &seed, 0);
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -401,6 +519,7 @@ fn emit_if_tracked(kind: EventKind) {
 
     let gid = (uid_gid >> 32) as u32;
     let quad = CredUidQuad::uniform(uid);
+    check_seccomp_bypass_on_syscall(&filter, pid_tgid, uid, gid, quad);
     emit_event_with_creds(&EmitArgs {
         kind,
         old_uid: uid,
@@ -411,6 +530,7 @@ fn emit_if_tracked(kind: EventKind) {
         new_cred: quad,
         real_cred_uid: uid,
         cred_flags: 0,
+        aux_regs: [0; 4],
     });
 }
 
@@ -483,6 +603,7 @@ fn check_and_update_uid_fallback(kind: EventKind, filter: &UidFilter, pid_tgid: 
                                 new_cred: cur_quad,
                                 real_cred_uid: uid,
                                 cred_flags: cflags,
+                                aux_regs: [0; 4],
                             });
                         }
                     }
@@ -500,6 +621,7 @@ fn check_and_update_uid_fallback(kind: EventKind, filter: &UidFilter, pid_tgid: 
                             new_cred: cur_quad,
                             real_cred_uid: uid,
                             cred_flags: 0,
+                            aux_regs: [0; 4],
                         });
                     }
                 }
@@ -508,13 +630,13 @@ fn check_and_update_uid_fallback(kind: EventKind, filter: &UidFilter, pid_tgid: 
                 && unsafe { TID_STATE.get(&tid) }.is_none()
                 && filter.is_tracked(uid)
             {
-                let seed = TidCredState::seeded(cur_quad, uid);
+                let seed = TidCredState::seeded_basic(cur_quad, uid);
                 let _ = TID_STATE.insert(&tid, &seed, 0);
             }
         }
         None => {
             if filter.is_tracked(uid) {
-                let seed = TidCredState::seeded(cur_quad, uid);
+                let seed = TidCredState::seeded_basic(cur_quad, uid);
                 let _ = TID_STATE.insert(&tid, &seed, 0);
             }
         }
@@ -563,12 +685,27 @@ fn check_and_update_uid(kind: EventKind) {
             unsafe { TID_STATE.get(&tgid).copied() }.map(|mut s| {
                 s.had_root_origin = 0;
                 s.drop_ts_ns = 0;
+                s.last_cap_eff = 0;
+                s.cap_seeded = 0;
+                s.seccomp_armed = 0;
                 s
             })
         } else {
             None
         }
     });
+
+    let watch_cap_seccomp = filter.watch_cap_seccomp();
+    let cur_cap_eff = if watch_cap_seccomp {
+        read_cap_effective(cred_ptr, &off)
+    } else {
+        None
+    };
+    let cur_seccomp = if watch_cap_seccomp {
+        read_task_seccomp_mode(&off)
+    } else {
+        None
+    };
 
     match prev {
         Some(mut st) => {
@@ -589,6 +726,18 @@ fn check_and_update_uid(kind: EventKind) {
                 );
                 st.last_quad = cur_quad;
                 st.real_uid = real_uid;
+                if let Some(cap) = cur_cap_eff {
+                    st.last_cap_eff = cap;
+                    st.cap_seeded = 1;
+                }
+                if cur_quad.has_uid_zero() {
+                    st.seccomp_armed = 0;
+                } else if cur_seccomp == Some(SECCOMP_MODE_FILTER) {
+                    st.seccomp_armed = 1;
+                } else if cur_seccomp == Some(SECCOMP_MODE_DISABLED) {
+                    st.seccomp_armed = 0;
+                }
+
                 let mut cflags = CRED_FLAG_FULL_QUAD_VALID;
                 if real_differed {
                     cflags |= CRED_FLAG_REAL_CRED_DIFFERED;
@@ -628,6 +777,7 @@ fn check_and_update_uid(kind: EventKind) {
                                 new_cred: cur_quad,
                                 real_cred_uid: real_uid,
                                 cred_flags: cflags,
+                                aux_regs: [0; 4],
                             });
                         }
                     }
@@ -645,20 +795,121 @@ fn check_and_update_uid(kind: EventKind) {
                             new_cred: cur_quad,
                             real_cred_uid: real_uid,
                             cred_flags: cflags,
+                            aux_regs: [0; 4],
                         });
                     }
                 }
                 let _ = TID_STATE.insert(&tid, &st, 0);
-            } else if direct_prev.is_none()
-                && (filter.is_tracked(cur_quad.uid) || filter.is_tracked(cur_quad.euid))
-            {
-                let seed = TidCredState::seeded(cur_quad, real_uid);
-                let _ = TID_STATE.insert(&tid, &seed, 0);
+            } else {
+                let tid_origin = st.had_root_origin != 0
+                    && ts_ns.saturating_sub(st.drop_ts_ns) <= ROOT_ORIGIN_TTL_NS;
+                let mut cflags = CRED_FLAG_FULL_QUAD_VALID;
+                if real_differed {
+                    cflags |= CRED_FLAG_REAL_CRED_DIFFERED;
+                }
+                if tid_origin {
+                    cflags |= CRED_FLAG_TID_ROOT_ORIGIN;
+                }
+                let mut dirty = direct_prev.is_none()
+                    && (filter.is_tracked(cur_quad.uid) || filter.is_tracked(cur_quad.euid));
+
+                if watch_cap_seccomp {
+                    if let Some(cur_cap) = cur_cap_eff {
+                        if st.cap_seeded != 0 && cur_cap != st.last_cap_eff {
+                            if let Some(source_uid) = classify_cap_escalation(
+                                &filter,
+                                &CapEscalationInput {
+                                    old_quad: st.last_quad,
+                                    new_quad: cur_quad,
+                                    real_cred_uid: real_uid,
+                                    tid_had_root_origin: tid_origin,
+                                    old_cap_eff: st.last_cap_eff,
+                                    new_cap_eff: cur_cap,
+                                },
+                            ) {
+                                emit_event_with_creds(&EmitArgs {
+                                    kind: EventKind::CapEscalation,
+                                    old_uid: source_uid,
+                                    new_uid: source_uid,
+                                    gid,
+                                    pid_tgid,
+                                    old_cred: st.last_quad,
+                                    new_cred: cur_quad,
+                                    real_cred_uid: real_uid,
+                                    cred_flags: cflags,
+                                    aux_regs: [st.last_cap_eff, cur_cap, 0, 0],
+                                });
+                            }
+                            st.last_cap_eff = cur_cap;
+                            dirty = true;
+                        } else if st.cap_seeded == 0 {
+                            st.last_cap_eff = cur_cap;
+                            st.cap_seeded = 1;
+                            dirty = true;
+                        }
+                    }
+
+                    if let Some(mode) = cur_seccomp {
+                        if st.seccomp_armed != 0 && mode == SECCOMP_MODE_DISABLED {
+                            if let Some(source_uid) = classify_seccomp_bypass(
+                                &filter,
+                                &SeccompBypassInput {
+                                    quad: cur_quad,
+                                    real_cred_uid: real_uid,
+                                    tid_had_root_origin: tid_origin,
+                                    was_seccomp_armed: true,
+                                    cur_seccomp_mode: mode,
+                                },
+                            ) {
+                                emit_event_with_creds(&EmitArgs {
+                                    kind: EventKind::SeccompBypass,
+                                    old_uid: source_uid,
+                                    new_uid: source_uid,
+                                    gid,
+                                    pid_tgid,
+                                    old_cred: st.last_quad,
+                                    new_cred: cur_quad,
+                                    real_cred_uid: real_uid,
+                                    cred_flags: cflags,
+                                    aux_regs: [
+                                        SECCOMP_MODE_FILTER as u64,
+                                        SECCOMP_MODE_DISABLED as u64,
+                                        0,
+                                        0,
+                                    ],
+                                });
+                            }
+                            st.seccomp_armed = 0;
+                            dirty = true;
+                        } else if st.seccomp_armed == 0
+                            && mode == SECCOMP_MODE_FILTER
+                            && !cur_quad.has_uid_zero()
+                        {
+                            st.seccomp_armed = 1;
+                            dirty = true;
+                        }
+                    }
+                }
+
+                if dirty {
+                    let _ = TID_STATE.insert(&tid, &st, 0);
+                }
             }
         }
         None => {
             if filter.is_tracked(cur_quad.uid) || filter.is_tracked(cur_quad.euid) {
-                let seed = TidCredState::seeded(cur_quad, real_uid);
+                let (cap_val, cap_ok, sec_armed) = if watch_cap_seccomp {
+                    (
+                        cur_cap_eff.unwrap_or(0),
+                        u32::from(cur_cap_eff.is_some()),
+                        u32::from(
+                            !cur_quad.has_uid_zero() && cur_seccomp == Some(SECCOMP_MODE_FILTER),
+                        ),
+                    )
+                } else {
+                    (0, 0, 0)
+                };
+                let seed = TidCredState::seeded(cur_quad, real_uid, cap_val, cap_ok, sec_armed);
                 let _ = TID_STATE.insert(&tid, &seed, 0);
             }
         }
@@ -825,18 +1076,6 @@ pub fn kp_commit_creds(ctx: ProbeContext) -> u32 {
         s.had_root_origin != 0 && ts_ns.saturating_sub(s.drop_ts_ns) <= ROOT_ORIGIN_TTL_NS
     });
 
-    if old_quad.eq_quad(&new_quad) {
-        if let Some(mut st) = prev {
-            // If an existing non-root thread explicitly drops CAP_SETUID, revoke root-origin marker.
-            if tid_origin && new_quad.all_nonzero() && new_has_cap_setuid == Some(false) {
-                st.had_root_origin = 0;
-                st.drop_ts_ns = 0;
-                let _ = TID_STATE.insert(&tid, &st, 0);
-            }
-        }
-        return 0;
-    }
-
     let real_differed = real_cred_ptr != old_cred_ptr;
     let real_uid = if real_differed {
         unsafe { bpf_probe_read_kernel::<u32>((real_cred_ptr + off.cred_uid) as *const u32) }
@@ -844,6 +1083,147 @@ pub fn kp_commit_creds(ctx: ProbeContext) -> u32 {
     } else {
         old_quad.uid
     };
+
+    let watch_cap_seccomp = filter.watch_cap_seccomp();
+    let new_cap_eff = if watch_cap_seccomp {
+        read_cap_effective(new_cred_ptr, &off)
+    } else {
+        None
+    };
+    let cur_seccomp = if watch_cap_seccomp {
+        read_task_seccomp_mode(&off)
+    } else {
+        None
+    };
+
+    let mut cflags = CRED_FLAG_FULL_QUAD_VALID;
+    if real_differed {
+        cflags |= CRED_FLAG_REAL_CRED_DIFFERED;
+    }
+    if tid_origin {
+        cflags |= CRED_FLAG_TID_ROOT_ORIGIN;
+    }
+
+    if old_quad.eq_quad(&new_quad) {
+        let mut seccomp_bypassed = false;
+        if watch_cap_seccomp {
+            if let Some(new_cap) = new_cap_eff {
+                if let Some(old_cap) = read_cap_effective(old_cred_ptr, &off) {
+                    if let Some(source_uid) = classify_cap_escalation(
+                        &filter,
+                        &CapEscalationInput {
+                            old_quad,
+                            new_quad,
+                            real_cred_uid: real_uid,
+                            tid_had_root_origin: tid_origin,
+                            old_cap_eff: old_cap,
+                            new_cap_eff: new_cap,
+                        },
+                    ) {
+                        emit_event_with_creds(&EmitArgs {
+                            kind: EventKind::CapEscalation,
+                            old_uid: source_uid,
+                            new_uid: source_uid,
+                            gid: new_gid,
+                            pid_tgid,
+                            old_cred: old_quad,
+                            new_cred: new_quad,
+                            real_cred_uid: real_uid,
+                            cred_flags: cflags,
+                            aux_regs: [old_cap, new_cap, 0, 0],
+                        });
+                    }
+                }
+            }
+            if let (Some(st), Some(mode)) = (prev, cur_seccomp) {
+                if st.seccomp_armed != 0 && mode == SECCOMP_MODE_DISABLED {
+                    if let Some(source_uid) = classify_seccomp_bypass(
+                        &filter,
+                        &SeccompBypassInput {
+                            quad: new_quad,
+                            real_cred_uid: real_uid,
+                            tid_had_root_origin: tid_origin,
+                            was_seccomp_armed: true,
+                            cur_seccomp_mode: mode,
+                        },
+                    ) {
+                        seccomp_bypassed = true;
+                        emit_event_with_creds(&EmitArgs {
+                            kind: EventKind::SeccompBypass,
+                            old_uid: source_uid,
+                            new_uid: source_uid,
+                            gid: new_gid,
+                            pid_tgid,
+                            old_cred: old_quad,
+                            new_cred: new_quad,
+                            real_cred_uid: real_uid,
+                            cred_flags: cflags,
+                            aux_regs: [
+                                SECCOMP_MODE_FILTER as u64,
+                                SECCOMP_MODE_DISABLED as u64,
+                                0,
+                                0,
+                            ],
+                        });
+                    }
+                }
+            }
+        }
+
+        let is_priv_override =
+            real_differed && (real_uid % AID_USER_OFFSET) <= filter.target_uid_max;
+        if let Some(mut st) = prev {
+            let mut dirty = false;
+            // If an existing non-root thread explicitly drops CAP_SETUID, revoke root-origin marker.
+            if tid_origin && new_quad.all_nonzero() && new_has_cap_setuid == Some(false) {
+                st.had_root_origin = 0;
+                st.drop_ts_ns = 0;
+                dirty = true;
+            }
+            if watch_cap_seccomp && !is_priv_override {
+                if let Some(cap) = new_cap_eff {
+                    if st.cap_seeded == 0 || st.last_cap_eff != cap {
+                        st.last_cap_eff = cap;
+                        st.cap_seeded = 1;
+                        dirty = true;
+                    }
+                }
+                if seccomp_bypassed {
+                    st.seccomp_armed = 0;
+                    dirty = true;
+                } else if let Some(mode) = cur_seccomp {
+                    if mode == SECCOMP_MODE_FILTER
+                        && st.seccomp_armed == 0
+                        && !new_quad.has_uid_zero()
+                    {
+                        st.seccomp_armed = 1;
+                        dirty = true;
+                    } else if mode == SECCOMP_MODE_DISABLED && st.seccomp_armed != 0 {
+                        st.seccomp_armed = 0;
+                        dirty = true;
+                    }
+                }
+            }
+            if dirty {
+                let _ = TID_STATE.insert(&tid, &st, 0);
+            }
+        } else if !is_priv_override
+            && (filter.is_tracked(new_quad.uid) || filter.is_tracked(new_quad.euid))
+        {
+            let (cap_val, cap_ok, sec_armed) = if watch_cap_seccomp {
+                (
+                    new_cap_eff.unwrap_or(0),
+                    u32::from(new_cap_eff.is_some()),
+                    u32::from(!new_quad.has_uid_zero() && cur_seccomp == Some(SECCOMP_MODE_FILTER)),
+                )
+            } else {
+                (0, 0, 0)
+            };
+            let seed = TidCredState::seeded(new_quad, real_uid, cap_val, cap_ok, sec_armed);
+            let _ = TID_STATE.insert(&tid, &seed, 0);
+        }
+        return 0;
+    }
 
     let decision = classify_cred_transition(
         &filter,
@@ -857,16 +1237,19 @@ pub fn kp_commit_creds(ctx: ProbeContext) -> u32 {
         },
     );
 
-    let mut next_state = prev.unwrap_or_else(|| TidCredState::seeded(new_quad, new_quad.uid));
+    let mut next_state = prev.unwrap_or_else(|| TidCredState::seeded_basic(new_quad, new_quad.uid));
     next_state.last_quad = new_quad;
     next_state.real_uid = new_quad.uid;
-
-    let mut cflags = CRED_FLAG_FULL_QUAD_VALID;
-    if real_differed {
-        cflags |= CRED_FLAG_REAL_CRED_DIFFERED;
+    if let Some(cap) = new_cap_eff {
+        next_state.last_cap_eff = cap;
+        next_state.cap_seeded = 1;
     }
-    if tid_origin {
-        cflags |= CRED_FLAG_TID_ROOT_ORIGIN;
+    if new_quad.has_uid_zero() {
+        next_state.seccomp_armed = 0;
+    } else if cur_seccomp == Some(SECCOMP_MODE_FILTER) {
+        next_state.seccomp_armed = 1;
+    } else if cur_seccomp == Some(SECCOMP_MODE_DISABLED) {
+        next_state.seccomp_armed = 0;
     }
 
     match decision {
@@ -901,6 +1284,7 @@ pub fn kp_commit_creds(ctx: ProbeContext) -> u32 {
                     new_cred: new_quad,
                     real_cred_uid: real_uid,
                     cred_flags: cflags,
+                    aux_regs: [0; 4],
                 });
             }
         }
@@ -918,6 +1302,7 @@ pub fn kp_commit_creds(ctx: ProbeContext) -> u32 {
                 new_cred: new_quad,
                 real_cred_uid: real_uid,
                 cred_flags: cflags,
+                aux_regs: [0; 4],
             });
         }
     }
@@ -1052,7 +1437,18 @@ pub fn sched_process_exec(_ctx: TracePointContext) -> u32 {
                     cur_quad.uid
                 };
                 if filter.is_tracked(cur_quad.uid) || filter.is_tracked(cur_quad.euid) {
-                    let seed = TidCredState::seeded(cur_quad, real_uid);
+                    let (cap_val, cap_ok, sec_armed) = if filter.watch_cap_seccomp() {
+                        let cap = read_cap_effective(cred_ptr, &off);
+                        let sec = read_task_seccomp_mode(&off);
+                        (
+                            cap.unwrap_or(0),
+                            u32::from(cap.is_some()),
+                            u32::from(!cur_quad.has_uid_zero() && sec == Some(SECCOMP_MODE_FILTER)),
+                        )
+                    } else {
+                        (0, 0, 0)
+                    };
+                    let seed = TidCredState::seeded(cur_quad, real_uid, cap_val, cap_ok, sec_armed);
                     let _ = TID_STATE.insert(&tid, &seed, 0);
                 }
                 if cur_quad.uid == 0 || cur_quad.euid == 0 {
@@ -1070,6 +1466,7 @@ pub fn sched_process_exec(_ctx: TracePointContext) -> u32 {
                         new_cred: cur_quad,
                         real_cred_uid: real_uid,
                         cred_flags: cflags,
+                        aux_regs: [0; 4],
                     });
                 }
                 return 0;
@@ -1081,7 +1478,7 @@ pub fn sched_process_exec(_ctx: TracePointContext) -> u32 {
     let uid = uid_gid as u32;
     let gid = (uid_gid >> 32) as u32;
     if filter.is_tracked(uid) {
-        let seed = TidCredState::seeded(CredUidQuad::uniform(uid), uid);
+        let seed = TidCredState::seeded_basic(CredUidQuad::uniform(uid), uid);
         let _ = TID_STATE.insert(&tid, &seed, 0);
     }
     if uid == 0 {
@@ -1096,6 +1493,7 @@ pub fn sched_process_exec(_ctx: TracePointContext) -> u32 {
             new_cred: quad,
             real_cred_uid: 0,
             cred_flags: 0,
+            aux_regs: [0; 4],
         });
     }
     0

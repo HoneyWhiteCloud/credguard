@@ -126,7 +126,7 @@ fun LogsScreen(
             when (state.eventFilter) {
                 EventFilter.ALL -> {}
                 EventFilter.CRITICAL -> if (ev.severity != "critical") return@filter false
-                EventFilter.INFO -> if (ev.severity != "info" || ev.suppressed) return@filter false
+                EventFilter.INFO -> if ((ev.severity != "info" && ev.severity != "warn") || ev.suppressed) return@filter false
                 EventFilter.SUPPRESSED -> if (!ev.suppressed) return@filter false
             }
             if (q.isEmpty()) return@filter true
@@ -589,6 +589,7 @@ private fun AppGroupCard(
                     timelineItems.forEachIndexed { idx, ev ->
                         val isLast = idx == timelineItems.lastIndex
                         val isCrit = ev.severity == "critical"
+                        val isWarn = ev.severity == "warn"
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(bottom = if (isLast) 0.dp else 10.dp),
                         ) {
@@ -601,7 +602,11 @@ private fun AppGroupCard(
                                         .padding(top = 5.dp)
                                         .size(8.dp)
                                         .background(
-                                            if (isCrit) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                            when {
+                                                isCrit -> MaterialTheme.colorScheme.error
+                                                isWarn -> MaterialTheme.colorScheme.tertiary
+                                                else -> MaterialTheme.colorScheme.primary
+                                            },
                                             CircleShape,
                                         ),
                                 )
@@ -688,10 +693,12 @@ private fun EventCard(
     modifier: Modifier = Modifier,
 ) {
     val isCritical = ev.severity == "critical"
+    val isWarn = ev.severity == "warn"
     val isEscalation = ev.isEscalation
     val containerColor = when {
         highlighted -> MaterialTheme.colorScheme.primaryContainer
         isCritical -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+        isWarn -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f)
         else -> MaterialTheme.colorScheme.surfaceContainerLow
     }
     val chevronRot by animateFloatAsState(
@@ -722,13 +729,21 @@ private fun EventCard(
                 ) {
                     Surface(
                         shape = RoundedCornerShape(8.dp),
-                        color = if (isCritical) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondaryContainer,
+                        color = when {
+                            isCritical -> MaterialTheme.colorScheme.error
+                            isWarn -> MaterialTheme.colorScheme.tertiary
+                            else -> MaterialTheme.colorScheme.secondaryContainer
+                        },
                     ) {
                         Text(
                             text = ev.event,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
-                            color = if (isCritical) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onSecondaryContainer,
+                            color = when {
+                                isCritical -> MaterialTheme.colorScheme.onError
+                                isWarn -> MaterialTheme.colorScheme.onTertiary
+                                else -> MaterialTheme.colorScheme.onSecondaryContainer
+                            },
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                         )
                     }
@@ -762,7 +777,7 @@ private fun EventCard(
                         appInfo?.let {
                             append(it.label)
                             it.packageName?.let { pkg -> append(" ($pkg)") }
-                        } ?: ev.comm?.let { append(it) } ?: ev.integrity?.let { append(it.path) }
+                        } ?: ev.comm?.let { append(it) } ?: ev.integrity?.let { append(it.path) } ?: ev.auxPath?.let { append(it) }
                     }
                     if (primaryLine.isNotEmpty()) {
                         Text(
@@ -779,7 +794,14 @@ private fun EventCard(
                             val tidSuffix = if (ev.tid != null && ev.tid != pid) "/TID ${ev.tid}" else ""
                             append(" · PID $pid$tidSuffix (${ev.comm ?: "?"}) · UID ${ev.oldUid}→${ev.newUid}")
                         }
-                        if (ev.pid == null && ev.integrity != null) append(" · ${ev.integrity.path}")
+                        if (ev.pid == null) {
+                            if (ev.oldUid != null && ev.newUid != null) append(" · UID ${ev.oldUid}→${ev.newUid}")
+                            if (ev.integrity != null) {
+                                append(" · ${ev.integrity.path}")
+                            } else if (ev.auxPath != null) {
+                                append(" · ${ev.auxPath}")
+                            }
+                        }
                     }
                     Text(
                         text = subLine,
@@ -827,6 +849,11 @@ private fun EventCard(
                     if (notableFds.isNotEmpty()) {
                         DetailLine("notable_fds", notableFds.joinToString(", "))
                     }
+                    if (ev.capOld != null && ev.capNew != null) {
+                        DetailLine("cap_eff", "${ev.capOld} → ${ev.capNew}")
+                    }
+                    ev.targetPid?.let { DetailLine("target_pid", "$it") }
+                    ev.auxPath?.let { DetailLine("path", it) }
                     ev.integrity?.let {
                         DetailLine("SHA-256", "${it.expectedSha256.take(16)}… → ${it.actualSha256.take(16)}…")
                     }

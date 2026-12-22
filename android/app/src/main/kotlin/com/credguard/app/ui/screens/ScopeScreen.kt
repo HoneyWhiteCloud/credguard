@@ -276,6 +276,18 @@ fun ScopeScreen(
                     onCheckedChange = { v -> onUpdateDraft { it.copy(logAllPrivilegedExec = v) } },
                 )
                 SettingSwitchRow(
+                    title = stringResource(R.string.switch_cap_seccomp_title),
+                    subtitle = stringResource(R.string.switch_cap_seccomp_desc),
+                    checked = cfg.watchCapAndSeccomp,
+                    onCheckedChange = { v -> onUpdateDraft { it.copy(watchCapAndSeccomp = v) } },
+                )
+                SettingSwitchRow(
+                    title = stringResource(R.string.switch_adb_persistence_title),
+                    subtitle = stringResource(R.string.switch_adb_persistence_desc),
+                    checked = cfg.watchAdbPersistence,
+                    onCheckedChange = { v -> onUpdateDraft { it.copy(watchAdbPersistence = v) } },
+                )
+                SettingSwitchRow(
                     title = stringResource(R.string.switch_art_noise_title),
                     subtitle = stringResource(R.string.switch_art_noise_desc),
                     checked = cfg.suppressArtStartupNoise,

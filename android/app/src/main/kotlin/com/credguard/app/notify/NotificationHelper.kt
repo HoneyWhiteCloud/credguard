@@ -96,6 +96,11 @@ object NotificationHelper {
             "privileged_exec" -> ctx.getString(R.string.notif_title_priv_exec, reason ?: "suspicious")
             "ktls_attach" -> ctx.getString(R.string.notif_title_ktls)
             "file_integrity_mismatch" -> ctx.getString(R.string.notif_title_integrity, extraPath ?: "system")
+            "cap_escalation" -> ctx.getString(R.string.notif_title_cap_escalation)
+            "seccomp_bypass" -> ctx.getString(R.string.notif_title_seccomp_bypass)
+            "root_persistence_tamper" -> ctx.getString(R.string.notif_title_root_persistence)
+            "root_grant_changed" -> ctx.getString(R.string.notif_title_root_grant_changed)
+            "usermodehelper_tamper" -> ctx.getString(R.string.notif_title_umh_tamper)
             else -> cleanNotificationTitle(rawTitle, ctx.getString(R.string.notif_fallback_title))
         }
     }

@@ -22,6 +22,15 @@ const HARD_EXCLUDED_SELINUX_TOKENS: &[&str] = &[
     "u:r:ksu:",
 ];
 
+const ALLOWED_KTHREADD_UMH_EXES: &[&str] = &[
+    "/sbin/modprobe",
+    "/system/bin/modprobe",
+    "/vendor/bin/modprobe",
+    "/sbin/hotplug",
+    "/system/bin/reboot",
+    "/system/bin/poweroff",
+];
+
 /// Multi-dimensional suppression rule requiring simultaneous binding across event kind,
 /// read-only executable path, SELinux domain, and parent lineage (never `comm`-only).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +153,10 @@ pub struct Config {
     pub watch_privileged_exec: bool,
     /// Log every `uid == 0` exec (noisy; disabled by default so only suspicious execs are logged).
     pub log_all_privileged_exec: bool,
+    /// Detect non-UID capability escalation (`CapEscalation`) and seccomp filter disarming (`SeccompBypass`).
+    pub watch_cap_and_seccomp: bool,
+    /// Watch `/data/adb` persistence scripts, module configs, and Root allowlists via `inotify`.
+    pub watch_adb_persistence: bool,
     /// High-risk syscall names to monitor via `kprobe/__arm64_sys_<name>`.
     pub watched_syscalls: Vec<String>,
     /// Per-(event, uid, comm) or per-(event, pid) rate limit window in seconds for non-bypassed events.
@@ -216,6 +229,8 @@ impl Default for Config {
             watch_ktls: true,
             watch_privileged_exec: true,
             log_all_privileged_exec: false,
+            watch_cap_and_seccomp: true,
+            watch_adb_persistence: true,
             watched_syscalls: vec![
                 "io_uring_setup".to_string(),
                 "userfaultfd".to_string(),
@@ -457,7 +472,10 @@ impl Config {
     /// Returns `true` if the event matches a configured allowlist entry.
     pub fn is_allowed(&self, kind: EventKind, old_uid: u32, comm: &str, exe: Option<&str>) -> bool {
         match kind {
-            EventKind::UidEscalation | EventKind::CommitCreds => {
+            EventKind::UidEscalation
+            | EventKind::CommitCreds
+            | EventKind::CapEscalation
+            | EventKind::SeccompBypass => {
                 let app_id = old_uid % credguard_common::AID_USER_OFFSET;
                 if self.allowed_escalation_uids.iter().any(|&u| {
                     u == old_uid || (u < credguard_common::AID_USER_OFFSET && u == app_id)
@@ -494,6 +512,15 @@ impl Config {
 
     /// Checks whether a `uid == 0` execution exhibits post-exploitation indicators.
     pub fn suspicious_exec_reason(&self, snapshot: &ProcSnapshot) -> Option<&'static str> {
+        if snapshot.ppid == Some(2) || snapshot.parent_comm.as_deref() == Some("kthreadd") {
+            let allowed_umh = snapshot.exe.as_deref().is_some_and(|exe| {
+                !exe.ends_with(" (deleted)") && ALLOWED_KTHREADD_UMH_EXES.contains(&exe)
+            });
+            if !allowed_umh {
+                return Some("kthreadd_usermodehelper_exec");
+            }
+        }
+
         if let Some(exe) = snapshot.exe.as_deref() {
             if self
                 .suspicious_exec_prefixes
@@ -566,6 +593,8 @@ mod tests {
 
         assert!(!cfg.is_allowed(EventKind::UidEscalation, 10_123, "evil_app", None));
         assert!(!cfg.is_allowed(EventKind::CommitCreds, 10_123, "crashpad_handle", None));
+        assert!(!cfg.is_allowed(EventKind::CapEscalation, 10_123, "evil_app", None));
+        assert!(!cfg.is_allowed(EventKind::SeccompBypass, 10_123, "evil_app", None));
         assert!(!cfg.is_allowed(EventKind::ModuleLoad, 0, "evil_app", Some("/system/bin/su")));
         assert!(!cfg.is_allowed(EventKind::SelinuxWriteEnforce, 0, "evil_app", None));
         assert!(cfg.is_allowed(EventKind::SyscallPtrace, 10_123, "crashpad_handle", None));
@@ -623,6 +652,59 @@ mod tests {
             cfg.suspicious_exec_reason(&su_domain),
             Some("unexpected_su_domain")
         );
+    }
+
+    #[test]
+    fn kthreadd_usermodehelper_exec_flags_non_allowlisted_children() {
+        let cfg = Config::default();
+
+        let malicious_umh = ProcSnapshot {
+            ppid: Some(2),
+            exe: Some("/data/local/tmp/pwn".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.suspicious_exec_reason(&malicious_umh),
+            Some("kthreadd_usermodehelper_exec")
+        );
+
+        let kthreadd_sh = ProcSnapshot {
+            parent_comm: Some("kthreadd".to_string()),
+            exe: Some("/system/bin/sh".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.suspicious_exec_reason(&kthreadd_sh),
+            Some("kthreadd_usermodehelper_exec")
+        );
+
+        let deleted_modprobe = ProcSnapshot {
+            ppid: Some(2),
+            exe: Some("/system/bin/modprobe (deleted)".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.suspicious_exec_reason(&deleted_modprobe),
+            Some("kthreadd_usermodehelper_exec")
+        );
+
+        let missing_exe = ProcSnapshot {
+            ppid: Some(2),
+            exe: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.suspicious_exec_reason(&missing_exe),
+            Some("kthreadd_usermodehelper_exec")
+        );
+
+        let legit_modprobe = ProcSnapshot {
+            ppid: Some(2),
+            parent_comm: Some("kthreadd".to_string()),
+            exe: Some("/system/bin/modprobe".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(cfg.suspicious_exec_reason(&legit_modprobe), None);
     }
 
     #[test]
@@ -766,6 +848,8 @@ mod tests {
         assert_eq!(cfg.rate_limit_secs, 30);
         assert!(cfg.watch_shell_uid);
         assert!(cfg.watch_module_load);
+        assert!(cfg.watch_cap_and_seccomp);
+        assert!(cfg.watch_adb_persistence);
         assert!(!cfg.watch_raw_sys_exit);
         assert!(!cfg.enhanced_mode);
         assert_eq!(cfg.selinux_poll_secs, 0);

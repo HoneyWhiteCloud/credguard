@@ -129,6 +129,10 @@
     <string name="switch_priv_exec_desc">检测守护进程拉起 sh、/data/local/tmp 执行及未授权 su 域</string>
     <string name="switch_log_all_priv_exec_title">记录全部 uid=0 execve（调试模式）</string>
     <string name="switch_log_all_priv_exec_desc">开启后正常 root 执行也会写入 info 日志，日常建议关闭</string>
+    <string name="switch_cap_seccomp_title">能力集提权与 Seccomp 绕过审计</string>
+    <string name="switch_cap_seccomp_desc">检测无 UID 跳变的危险 Capability 提升与 Seccomp 过滤降级 (2 → 0)</string>
+    <string name="switch_adb_persistence_title">监控 /data/adb 持久化与授权变更</string>
+    <string name="switch_adb_persistence_desc">通过内核 inotify 实时监控 service.d、模块脚本及 Root 白名单新增授权</string>
     <string name="switch_art_noise_title">过滤 Android ART 启动噪声</string>
     <string name="switch_art_noise_desc">忽略 zygote64 / app_process64 初始化时的常规 userfaultfd 与 memfd_create</string>
     <string name="label_watched_syscalls">高危系统调用采样 (%1$d/%2$d)</string>
@@ -268,6 +272,11 @@
     <string name="notif_title_priv_exec">异常特权执行 (%1$s)</string>
     <string name="notif_title_ktls">检测到 kTLS 挂载</string>
     <string name="notif_title_integrity">系统文件被篡改 (%1$s)</string>
+    <string name="notif_title_cap_escalation">检测到非 UID 能力提权</string>
+    <string name="notif_title_seccomp_bypass">Seccomp 过滤被绕过</string>
+    <string name="notif_title_root_persistence">/data/adb 持久化配置被修改</string>
+    <string name="notif_title_root_grant_changed">Root 白名单新增授权</string>
+    <string name="notif_title_umh_tamper">UMH 内核参数被篡改</string>
     <string name="notif_title_test">CredGuard 测试通知</string>
     <string name="notif_body_test">CredGuard 高危事件实时通知功能工作正常。</string>
 

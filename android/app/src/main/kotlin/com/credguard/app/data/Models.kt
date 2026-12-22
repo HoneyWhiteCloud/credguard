@@ -38,6 +38,8 @@ val ALL_SYSCALLS = listOf(
 val ALL_NOTIFY_EVENTS = listOf(
     "uid_escalation",
     "commit_creds_escalation",
+    "cap_escalation",
+    "seccomp_bypass",
     "uid_restoration",
     "module_load",
     "selinux_write_enforce",
@@ -46,6 +48,9 @@ val ALL_NOTIFY_EVENTS = listOf(
     "privileged_exec",
     "ktls_attach",
     "file_integrity_mismatch",
+    "root_persistence_tamper",
+    "root_grant_changed",
+    "usermodehelper_tamper",
     "io_uring_setup",
     "userfaultfd",
     "bpf",
@@ -125,6 +130,8 @@ data class CredGuardConfig(
     val watchKtls: Boolean = true,
     val watchPrivilegedExec: Boolean = true,
     val logAllPrivilegedExec: Boolean = false,
+    val watchCapAndSeccomp: Boolean = true,
+    val watchAdbPersistence: Boolean = true,
     val watchedSyscalls: List<String> = ALL_SYSCALLS,
     val rateLimitSecs: Long = 10L,
     val rateLimitByUidComm: Boolean = true,
@@ -166,6 +173,8 @@ data class CredGuardConfig(
         put("watch_ktls", watchKtls)
         put("watch_privileged_exec", watchPrivilegedExec)
         put("log_all_privileged_exec", logAllPrivilegedExec)
+        put("watch_cap_and_seccomp", watchCapAndSeccomp)
+        put("watch_adb_persistence", watchAdbPersistence)
         put("watched_syscalls", JSONArray(watchedSyscalls))
         put("rate_limit_secs", rateLimitSecs)
         put("rate_limit_by_uid_comm", rateLimitByUidComm)
@@ -232,6 +241,8 @@ data class CredGuardConfig(
                 watchKtls = obj.optBoolean("watch_ktls", def.watchKtls),
                 watchPrivilegedExec = obj.optBoolean("watch_privileged_exec", def.watchPrivilegedExec),
                 logAllPrivilegedExec = obj.optBoolean("log_all_privileged_exec", def.logAllPrivilegedExec),
+                watchCapAndSeccomp = obj.optBoolean("watch_cap_and_seccomp", def.watchCapAndSeccomp),
+                watchAdbPersistence = obj.optBoolean("watch_adb_persistence", def.watchAdbPersistence),
                 watchedSyscalls = obj.optJSONArray("watched_syscalls")?.toStringList() ?: def.watchedSyscalls,
                 rateLimitSecs = obj.optLong("rate_limit_secs", def.rateLimitSecs),
                 rateLimitByUidComm = obj.optBoolean("rate_limit_by_uid_comm", def.rateLimitByUidComm),
@@ -278,6 +289,8 @@ fun applyPreset(cfg: CredGuardConfig, preset: PresetId): CredGuardConfig = when 
         watchSelinuxWrite = true,
         watchKtls = true,
         watchPrivilegedExec = true,
+        watchCapAndSeccomp = true,
+        watchAdbPersistence = true,
         watchedSyscalls = ALL_SYSCALLS,
         suppressArtStartupNoise = false,
         rateLimitSecs = 5L,
@@ -297,6 +310,8 @@ fun applyPreset(cfg: CredGuardConfig, preset: PresetId): CredGuardConfig = when 
         watchSelinuxWrite = true,
         watchKtls = true,
         watchPrivilegedExec = true,
+        watchCapAndSeccomp = true,
+        watchAdbPersistence = true,
         watchedSyscalls = ALL_SYSCALLS,
         suppressArtStartupNoise = true,
         rateLimitByUidComm = true,
@@ -317,6 +332,8 @@ fun applyPreset(cfg: CredGuardConfig, preset: PresetId): CredGuardConfig = when 
         watchSelinuxWrite = true,
         watchKtls = false,
         watchPrivilegedExec = true,
+        watchCapAndSeccomp = true,
+        watchAdbPersistence = true,
         watchedSyscalls = emptyList(),
         suppressArtStartupNoise = true,
         rateLimitByUidComm = true,
@@ -466,6 +483,10 @@ data class EventRecord(
     val matchedRule: String? = null,
     val suppressedRepeats: Long? = null,
     val selinuxEnforce: Int? = null,
+    val capOld: String? = null,
+    val capNew: String? = null,
+    val targetPid: Int? = null,
+    val auxPath: String? = null,
     val integrity: IntegrityViolation? = null,
     val proc: ProcSnapshot? = null,
     val rawJson: String,
@@ -532,6 +553,10 @@ data class EventRecord(
                     matchedRule = obj.optStringOrNull("matched_rule"),
                     suppressedRepeats = obj.optLongOrNull("suppressed_repeats"),
                     selinuxEnforce = obj.optIntOrNull("selinux_enforce"),
+                    capOld = obj.optStringOrNull("cap_old"),
+                    capNew = obj.optStringOrNull("cap_new"),
+                    targetPid = obj.optIntOrNull("target_pid"),
+                    auxPath = obj.optStringOrNull("aux_path"),
                     integrity = integrity,
                     proc = proc,
                     rawJson = obj.toString(2),

@@ -11,11 +11,109 @@ use sha2::{Digest, Sha256};
 
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 
+pub const DEFAULT_UMH_SYSCTL_PATHS: &[&str] =
+    &["/proc/sys/kernel/modprobe", "/proc/sys/kernel/core_pattern"];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IntegrityViolation {
     pub path: String,
     pub expected_sha256: String,
     pub actual_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SysctlViolation {
+    pub path: String,
+    pub expected_value: String,
+    pub actual_value: String,
+}
+
+struct WatchedSysctl {
+    baseline: String,
+    last_reported: Option<String>,
+}
+
+/// Lightweight startup-baseline monitor for Usermodehelper (UMH) sysctl paths
+/// (`/proc/sys/kernel/modprobe`, `/proc/sys/kernel/core_pattern`).
+pub struct SysctlBaselineMonitor {
+    entries: HashMap<PathBuf, WatchedSysctl>,
+}
+
+impl SysctlBaselineMonitor {
+    pub fn new_default() -> Self {
+        Self::new(DEFAULT_UMH_SYSCTL_PATHS)
+    }
+
+    pub fn new<P: AsRef<Path>>(paths: &[P]) -> Self {
+        let mut entries = HashMap::new();
+        for p in paths {
+            let path = p.as_ref().to_path_buf();
+            if entries.contains_key(&path) {
+                continue;
+            }
+            match read_sysctl_trimmed(&path) {
+                Ok(val) => {
+                    info!(
+                        "UMH sysctl baseline recorded: {} = {:?}",
+                        path.display(),
+                        val
+                    );
+                    entries.insert(
+                        path,
+                        WatchedSysctl {
+                            baseline: val,
+                            last_reported: None,
+                        },
+                    );
+                }
+                Err(err) => {
+                    debug!("Skipping unreadable UMH sysctl {}: {err}", path.display());
+                }
+            }
+        }
+        Self { entries }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn poll_all(&mut self) -> Vec<SysctlViolation> {
+        let mut violations = Vec::new();
+        for (path, watched) in &mut self.entries {
+            let actual = match read_sysctl_trimmed(path) {
+                Ok(val) => val,
+                Err(err) => {
+                    warn!("Failed to read UMH sysctl {}: {err}", path.display());
+                    continue;
+                }
+            };
+            if actual == watched.baseline {
+                watched.last_reported = None;
+                continue;
+            }
+            if watched.last_reported.as_deref() == Some(actual.as_str()) {
+                continue;
+            }
+            watched.last_reported = Some(actual.clone());
+            violations.push(SysctlViolation {
+                path: path.to_string_lossy().into_owned(),
+                expected_value: watched.baseline.clone(),
+                actual_value: actual,
+            });
+        }
+        violations.sort_by(|a, b| a.path.cmp(&b.path));
+        violations
+    }
+}
+
+fn read_sysctl_trimmed(path: &Path) -> std::io::Result<String> {
+    let raw = fs::read_to_string(path)?;
+    Ok(raw.trim().to_string())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -272,6 +370,46 @@ mod tests {
         fs::write(&target, b"clean-after-reboot").unwrap();
         let mut rebooted = IntegrityMonitor::new_with_boot_id(&paths, &cache, "boot-2");
         assert!(rebooted.poll_all().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sysctl_baseline_detects_umh_tamper_and_deduplicates() {
+        let dir = std::env::temp_dir().join(format!("credguard-sysctl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let modprobe = dir.join("modprobe");
+        let core_pattern = dir.join("core_pattern");
+        fs::write(&modprobe, "/sbin/modprobe\n").unwrap();
+        fs::write(&core_pattern, "core\n").unwrap();
+
+        let mut mon = SysctlBaselineMonitor::new(&[
+            modprobe.clone(),
+            core_pattern.clone(),
+            dir.join("missing"),
+        ]);
+        assert_eq!(mon.len(), 2);
+        assert!(mon.poll_all().is_empty());
+
+        // Tamper core_pattern -> single violation, subsequent poll deduplicated
+        fs::write(&core_pattern, "|/data/local/tmp/pwn.sh\n").unwrap();
+        let v1 = mon.poll_all();
+        assert_eq!(v1.len(), 1);
+        assert_eq!(v1[0].expected_value, "core");
+        assert_eq!(v1[0].actual_value, "|/data/local/tmp/pwn.sh");
+        assert!(mon.poll_all().is_empty());
+
+        // Tamper with a different value -> fires again
+        fs::write(&core_pattern, "|/dev/evil\n").unwrap();
+        assert_eq!(mon.poll_all().len(), 1);
+
+        // Restore then re-tamper with original evil value -> fires again
+        fs::write(&core_pattern, "core\n").unwrap();
+        assert!(mon.poll_all().is_empty());
+        fs::write(&core_pattern, "|/dev/evil\n").unwrap();
+        assert_eq!(mon.poll_all().len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

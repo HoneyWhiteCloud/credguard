@@ -14,9 +14,28 @@ pub const AID_SYSTEM: u32 = 1_000;
 /// Android ADB shell UID (`AID_SHELL`).
 pub const AID_SHELL: u32 = 2_000;
 
-/// Maximum plausible Android multi-user UID/GID (supports up to user 99).
-/// Values above this threshold indicate corrupt or misaligned `struct cred` reads.
-pub const MAX_SANE_UID: u32 = 10_000_000;
+/// Maximum plausible standard Android multi-user profile ID (covers AOSP users, Work
+/// Profile, Samsung Dual Messenger 95, Huawei App Twin 128, and Samsung Secure Folder 150).
+pub const MAX_SANE_STANDARD_USER_ID: u32 = 150;
+
+/// Maximum plausible standard Android multi-user UID/GID (`0..=15_099_999`, users `0..=150`).
+/// Corrupt/misaligned `struct cred` reads (e.g., `0x01010100 = 16_843_008`) fall above this bound.
+pub const MAX_SANE_UID: u32 = (MAX_SANE_STANDARD_USER_ID + 1) * AID_USER_OFFSET - 1;
+
+/// OEM App Cloner / Dual Apps Android user profile ID (ColorOS / OxygenOS / MIUI / HyperOS).
+pub const OEM_CLONE_USER_ID: u32 = 999;
+
+/// Start of OEM App Cloner UID/GID range (`99_900_000`, user `999`).
+pub const OEM_CLONE_UID_MIN: u32 = OEM_CLONE_USER_ID * AID_USER_OFFSET;
+
+/// End of OEM App Cloner UID/GID range (`99_999_999`, user `999`).
+pub const OEM_CLONE_UID_MAX: u32 = (OEM_CLONE_USER_ID + 1) * AID_USER_OFFSET - 1;
+
+/// Returns `true` when `id` belongs to a valid standard Android user (`0..=150`) or OEM App Cloner (`999`).
+#[inline(always)]
+pub const fn is_sane_uid(id: u32) -> bool {
+    id <= MAX_SANE_UID || (id >= OEM_CLONE_UID_MIN && id <= OEM_CLONE_UID_MAX)
+}
 
 /// Maximum plausible `cred->usage` refcount at `commit_creds()` entry.
 pub const MAX_SANE_CRED_USAGE: u64 = 0x00ff_ffff;
@@ -32,7 +51,7 @@ pub const AID_ISOLATED_END: u32 = 99_999;
 pub const CAP_SETUID_BIT: u32 = 1 << 7;
 
 /// Number of `u32` slots in the eBPF `CONFIG` array map.
-pub const CFG_LEN: usize = 15;
+pub const CFG_LEN: usize = 17;
 pub const CFG_IDX_FLAGS: u32 = 0;
 pub const CFG_IDX_UID_MIN: u32 = 1;
 pub const CFG_IDX_UID_MAX: u32 = 2;
@@ -48,6 +67,8 @@ pub const CFG_IDX_TASK_CRED_OFF: u32 = 11;
 pub const CFG_IDX_DAEMON_TGID: u32 = 12;
 pub const CFG_IDX_CRED_USAGE_OFF: u32 = 13;
 pub const CFG_IDX_CRED_USER_NS_OFF: u32 = 14;
+pub const CFG_IDX_CRED_CAP_EFF_OFF: u32 = 15;
+pub const CFG_IDX_TASK_SECCOMP_OFF: u32 = 16;
 
 /// Runtime bitflags stored in eBPF `CONFIG[0]`.
 pub const CFG_FLAG_WATCH_SHELL: u32 = 1 << 0;
@@ -61,6 +82,34 @@ pub const CFG_FLAG_CAP_OFF_VALID: u32 = 1 << 4;
 pub const CFG_FLAG_EMIT_RESTORATION: u32 = 1 << 5;
 /// `cred.user_ns` offset in `CONFIG[14]` is resolved and valid.
 pub const CFG_FLAG_USER_NS_OFF_VALID: u32 = 1 << 6;
+/// `cred.cap_effective` offset in `CONFIG[15]` is resolved and valid.
+pub const CFG_FLAG_CAP_EFF_OFF_VALID: u32 = 1 << 7;
+/// `task_struct.seccomp` offset in `CONFIG[16]` is resolved and valid.
+pub const CFG_FLAG_SECCOMP_OFF_VALID: u32 = 1 << 8;
+/// Enable non-UID capability escalation and seccomp bypass detection in eBPF.
+pub const CFG_FLAG_WATCH_CAP_SECCOMP: u32 = 1 << 9;
+
+/// Linux `seccomp.mode` constants.
+pub const SECCOMP_MODE_DISABLED: u32 = 0;
+pub const SECCOMP_MODE_STRICT: u32 = 1;
+pub const SECCOMP_MODE_FILTER: u32 = 2;
+
+/// High-risk Linux capability mask indicating non-UID privilege escape when newly gained
+/// (`CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`, `CAP_SETUID`, `CAP_SETPCAP`, `CAP_NET_ADMIN`,
+/// `CAP_NET_RAW`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_PTRACE`, `CAP_SYS_ADMIN`,
+/// `CAP_PERFMON`, `CAP_BPF`).
+pub const DANGEROUS_CAP_MASK: u64 = (1u64 << 1)
+    | (1u64 << 2)
+    | (1u64 << 7)
+    | (1u64 << 8)
+    | (1u64 << 12)
+    | (1u64 << 13)
+    | (1u64 << 16)
+    | (1u64 << 17)
+    | (1u64 << 19)
+    | (1u64 << 21)
+    | (1u64 << 38)
+    | (1u64 << 39);
 
 /// Bitflags describing kernel-captured credential metadata in [`Event::cred_flags`].
 pub const CRED_FLAG_FULL_QUAD_VALID: u32 = 1 << 0;
@@ -105,11 +154,11 @@ impl CredUidQuad {
 
     #[inline(always)]
     pub const fn is_sane_uids(&self, gid: u32) -> bool {
-        self.uid <= MAX_SANE_UID
-            && self.euid <= MAX_SANE_UID
-            && self.suid <= MAX_SANE_UID
-            && self.fsuid <= MAX_SANE_UID
-            && gid <= MAX_SANE_UID
+        is_sane_uid(self.uid)
+            && is_sane_uid(self.euid)
+            && is_sane_uid(self.suid)
+            && is_sane_uid(self.fsuid)
+            && is_sane_uid(gid)
     }
 
     #[inline(always)]
@@ -187,7 +236,10 @@ impl UidFilter {
     #[inline(always)]
     pub const fn default_filter() -> Self {
         Self {
-            flags: CFG_FLAG_WATCH_SHELL | CFG_FLAG_WATCH_ISOLATED | CFG_FLAG_EMIT_RESTORATION,
+            flags: CFG_FLAG_WATCH_SHELL
+                | CFG_FLAG_WATCH_ISOLATED
+                | CFG_FLAG_EMIT_RESTORATION
+                | CFG_FLAG_WATCH_CAP_SECCOMP,
             uid_min: AID_APP_START,
             uid_max: AID_ISOLATED_END,
             target_uid_max: AID_APP_START - 1,
@@ -212,6 +264,11 @@ impl UidFilter {
     #[inline(always)]
     pub const fn emit_restoration(&self) -> bool {
         (self.flags & CFG_FLAG_EMIT_RESTORATION) != 0
+    }
+
+    #[inline(always)]
+    pub const fn watch_cap_seccomp(&self) -> bool {
+        (self.flags & CFG_FLAG_WATCH_CAP_SECCOMP) != 0
     }
 
     /// Returns `true` if `uid` falls within the configured monitored source scope.
@@ -372,6 +429,75 @@ pub const fn classify_cred_transition(
     }
 }
 
+/// Compact parameter bundle for [`classify_cap_escalation`] keeping eBPF call ABI <= 2 registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapEscalationInput {
+    pub old_quad: CredUidQuad,
+    pub new_quad: CredUidQuad,
+    pub real_cred_uid: u32,
+    pub tid_had_root_origin: bool,
+    pub old_cap_eff: u64,
+    pub new_cap_eff: u64,
+}
+
+/// Detects non-UID capability escalation where a tracked non-privileged thread retains the same
+/// UID 4-tuple but unexpectedly acquires one or more high-risk bits in [`DANGEROUS_CAP_MASK`].
+#[inline(always)]
+pub const fn classify_cap_escalation(
+    filter: &UidFilter,
+    input: &CapEscalationInput,
+) -> Option<u32> {
+    if !input.old_quad.eq_quad(&input.new_quad) {
+        return None;
+    }
+    if input.tid_had_root_origin {
+        return None;
+    }
+    if (input.real_cred_uid % AID_USER_OFFSET) <= filter.target_uid_max {
+        return None;
+    }
+    if !input.old_quad.all_above_target(filter.target_uid_max) {
+        return None;
+    }
+    let gained_dangerous = (input.new_cap_eff & !input.old_cap_eff) & DANGEROUS_CAP_MASK;
+    if gained_dangerous == 0 {
+        return None;
+    }
+    input.old_quad.first_tracked_uid(filter)
+}
+
+/// Compact parameter bundle for [`classify_seccomp_bypass`] keeping eBPF call ABI <= 2 registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeccompBypassInput {
+    pub quad: CredUidQuad,
+    pub real_cred_uid: u32,
+    pub tid_had_root_origin: bool,
+    pub was_seccomp_armed: bool,
+    pub cur_seccomp_mode: u32,
+}
+
+/// Detects seccomp filter disarming where a tracked non-privileged thread previously observed in
+/// `SECCOMP_MODE_FILTER` (`2`) transitions to `SECCOMP_MODE_DISABLED` (`0`).
+#[inline(always)]
+pub const fn classify_seccomp_bypass(
+    filter: &UidFilter,
+    input: &SeccompBypassInput,
+) -> Option<u32> {
+    if !input.was_seccomp_armed || input.cur_seccomp_mode != SECCOMP_MODE_DISABLED {
+        return None;
+    }
+    if input.tid_had_root_origin {
+        return None;
+    }
+    if (input.real_cred_uid % AID_USER_OFFSET) <= filter.target_uid_max {
+        return None;
+    }
+    if !input.quad.all_above_target(filter.target_uid_max) {
+        return None;
+    }
+    input.quad.first_tracked_uid(filter)
+}
+
 /// Returns `true` if `uid` belongs to an untrusted Android app/isolated sandbox
 /// in any Android user profile (`uid % 100_000 >= 10_000`).
 #[inline(always)]
@@ -422,6 +548,10 @@ pub enum EventKind {
     SyscallUnshare = 16,
     /// Tracked UID invoked `splice`.
     SyscallSplice = 17,
+    /// Tracked non-privileged thread gained dangerous effective capabilities without UID change.
+    CapEscalation = 18,
+    /// Tracked non-privileged thread's `seccomp.mode` dropped from `SECCOMP_MODE_FILTER` (`2`) to `0`.
+    SeccompBypass = 19,
 }
 
 impl EventKind {
@@ -445,6 +575,8 @@ impl EventKind {
             15 => Some(Self::SyscallPerfEventOpen),
             16 => Some(Self::SyscallUnshare),
             17 => Some(Self::SyscallSplice),
+            18 => Some(Self::CapEscalation),
+            19 => Some(Self::SeccompBypass),
             _ => None,
         }
     }
@@ -469,6 +601,8 @@ impl EventKind {
             Self::SyscallPerfEventOpen => "perf_event_open",
             Self::SyscallUnshare => "unshare",
             Self::SyscallSplice => "splice",
+            Self::CapEscalation => "cap_escalation",
+            Self::SeccompBypass => "seccomp_bypass",
         }
     }
 
@@ -483,6 +617,8 @@ impl EventKind {
                 | Self::SelinuxWriteEnforce
                 | Self::KtlsAttach
                 | Self::PrivilegedExec
+                | Self::CapEscalation
+                | Self::SeccompBypass
         )
     }
 
@@ -496,6 +632,8 @@ impl EventKind {
                 | Self::ModuleLoad
                 | Self::SelinuxWriteEnforce
                 | Self::PrivilegedExec
+                | Self::CapEscalation
+                | Self::SeccompBypass
         )
     }
 
@@ -518,7 +656,9 @@ impl EventKind {
             | Self::PrivilegedExec
             | Self::KtlsAttach
             | Self::UidRestoration
-            | Self::InvalidCredRead => None,
+            | Self::InvalidCredRead
+            | Self::CapEscalation
+            | Self::SeccompBypass => None,
         }
     }
 }
@@ -565,7 +705,8 @@ pub struct Event {
     pub cred_flags: u32,
     /// Task `comm` truncated to 16 bytes.
     pub comm: [u8; MAX_COMM_LEN],
-    /// Diagnostic metadata populated only for [`EventKind::InvalidCredRead`].
+    /// Diagnostic metadata for [`EventKind::InvalidCredRead`] and multiplexed auxiliary
+    /// payload slot (`diag.regs[0..4]`) for `CapEscalation` / `SeccompBypass` events.
     pub diag: CredDiag,
 }
 
@@ -592,8 +733,17 @@ mod tests {
         assert!(normal.is_sane_uids(10_448));
         assert!(CredUidQuad::uniform(0).is_sane_uids(0));
         assert!(CredUidQuad::uniform(1_010_234).is_sane_uids(1_010_234));
+        assert!(CredUidQuad::uniform(12_810_234).is_sane_uids(12_810_234)); // Huawei App Twin (128)
+        assert!(CredUidQuad::uniform(15_010_234).is_sane_uids(15_010_234)); // Samsung Secure Folder (150)
         assert!(CredUidQuad::uniform(MAX_SANE_UID).is_sane_uids(MAX_SANE_UID));
 
+        // OEM App Cloner / Dual Apps (ColorOS/OxygenOS/MIUI user 999)
+        assert!(CredUidQuad::uniform(99_910_124).is_sane_uids(99_910_124));
+        assert!(CredUidQuad::uniform(99_999_072).is_sane_uids(99_999_072));
+        assert!(CredUidQuad::uniform(0).is_sane_uids(99_910_124));
+        assert!(CredUidQuad::uniform(OEM_CLONE_UID_MIN).is_sane_uids(OEM_CLONE_UID_MAX));
+
+        // Corrupt / misaligned struct cred reads and out-of-range UIDs MUST fail
         let sample1 = CredUidQuad {
             uid: 16_842_753,
             euid: 0,
@@ -601,6 +751,9 @@ mod tests {
             fsuid: 0,
         };
         assert!(!sample1.is_sane_uids(0));
+        assert!(!CredUidQuad::uniform(15_100_000).is_sane_uids(0));
+        assert!(!CredUidQuad::uniform(99_899_999).is_sane_uids(0));
+        assert!(!CredUidQuad::uniform(100_000_000).is_sane_uids(0));
         assert!(!normal.is_sane_uids(u32::MAX));
         assert!(!CredUidQuad::uniform(u32::MAX).is_sane_uids(0));
     }
@@ -880,6 +1033,8 @@ mod tests {
             EventKind::SyscallPerfEventOpen,
             EventKind::SyscallUnshare,
             EventKind::SyscallSplice,
+            EventKind::CapEscalation,
+            EventKind::SeccompBypass,
         ];
 
         for kind in kinds {
@@ -889,6 +1044,10 @@ mod tests {
         assert_eq!(EventKind::from_u32(999), None);
         assert!(EventKind::ModuleLoad.is_critical());
         assert!(EventKind::ModuleLoad.bypass_rate_limit());
+        assert!(EventKind::CapEscalation.is_critical());
+        assert!(EventKind::CapEscalation.bypass_rate_limit());
+        assert!(EventKind::SeccompBypass.is_critical());
+        assert!(EventKind::SeccompBypass.bypass_rate_limit());
         assert!(EventKind::KtlsAttach.is_critical());
         assert!(!EventKind::KtlsAttach.bypass_rate_limit());
         assert!(!EventKind::UidRestoration.is_critical());
@@ -897,5 +1056,232 @@ mod tests {
         assert!(!EventKind::InvalidCredRead.bypass_rate_limit());
         assert!(!EventKind::SyscallSplice.is_critical());
         assert!(!EventKind::SyscallSplice.bypass_rate_limit());
+    }
+
+    #[test]
+    fn classifies_non_uid_cap_escalation() {
+        let filter = UidFilter::default_filter();
+
+        // 1. Untrusted app gaining CAP_SYS_ADMIN (bit 21) or CAP_BPF (bit 39) without UID change
+        assert_eq!(
+            classify_cap_escalation(
+                &filter,
+                &CapEscalationInput {
+                    old_quad: CredUidQuad::uniform(10_450),
+                    new_quad: CredUidQuad::uniform(10_450),
+                    real_cred_uid: 10_450,
+                    tid_had_root_origin: false,
+                    old_cap_eff: 0,
+                    new_cap_eff: (1u64 << 21) | (1u64 << 39),
+                },
+            ),
+            Some(10_450)
+        );
+
+        // 2. Multi-user app UID (user 10 -> 1010450) gaining CAP_SETUID
+        assert_eq!(
+            classify_cap_escalation(
+                &filter,
+                &CapEscalationInput {
+                    old_quad: CredUidQuad::uniform(1_010_450),
+                    new_quad: CredUidQuad::uniform(1_010_450),
+                    real_cred_uid: 1_010_450,
+                    tid_had_root_origin: false,
+                    old_cap_eff: 0,
+                    new_cap_eff: 1u64 << 7,
+                },
+            ),
+            Some(1_010_450)
+        );
+
+        // 3. Benign non-dangerous capability (e.g. CAP_CHOWN = bit 0) is ignored
+        assert_eq!(
+            classify_cap_escalation(
+                &filter,
+                &CapEscalationInput {
+                    old_quad: CredUidQuad::uniform(10_450),
+                    new_quad: CredUidQuad::uniform(10_450),
+                    real_cred_uid: 10_450,
+                    tid_had_root_origin: false,
+                    old_cap_eff: 0,
+                    new_cap_eff: 1u64 << 0,
+                },
+            ),
+            None
+        );
+
+        // 4. Same or dropped capabilities produce None
+        assert_eq!(
+            classify_cap_escalation(
+                &filter,
+                &CapEscalationInput {
+                    old_quad: CredUidQuad::uniform(10_450),
+                    new_quad: CredUidQuad::uniform(10_450),
+                    real_cred_uid: 10_450,
+                    tid_had_root_origin: false,
+                    old_cap_eff: 1u64 << 21,
+                    new_cap_eff: 1u64 << 21,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            classify_cap_escalation(
+                &filter,
+                &CapEscalationInput {
+                    old_quad: CredUidQuad::uniform(10_450),
+                    new_quad: CredUidQuad::uniform(10_450),
+                    real_cred_uid: 10_450,
+                    tid_had_root_origin: false,
+                    old_cap_eff: 1u64 << 21,
+                    new_cap_eff: 0,
+                },
+            ),
+            None
+        );
+
+        // 5. UID changed transitions are handled by classify_cred_transition, not CapEscalation
+        assert_eq!(
+            classify_cap_escalation(
+                &filter,
+                &CapEscalationInput {
+                    old_quad: CredUidQuad::uniform(10_450),
+                    new_quad: CredUidQuad::uniform(0),
+                    real_cred_uid: 10_450,
+                    tid_had_root_origin: false,
+                    old_cap_eff: 0,
+                    new_cap_eff: 1u64 << 21,
+                },
+            ),
+            None
+        );
+
+        // 6. Privileged real_cred_uid (0, 1000, 2000 with default target_uid_max=9999) or root origin ignored
+        for priv_uid in [0, 1_000, 2_000] {
+            assert_eq!(
+                classify_cap_escalation(
+                    &filter,
+                    &CapEscalationInput {
+                        old_quad: CredUidQuad::uniform(10_450),
+                        new_quad: CredUidQuad::uniform(10_450),
+                        real_cred_uid: priv_uid,
+                        tid_had_root_origin: false,
+                        old_cap_eff: 0,
+                        new_cap_eff: 1u64 << 21,
+                    },
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            classify_cap_escalation(
+                &filter,
+                &CapEscalationInput {
+                    old_quad: CredUidQuad::uniform(10_450),
+                    new_quad: CredUidQuad::uniform(10_450),
+                    real_cred_uid: 10_450,
+                    tid_had_root_origin: true,
+                    old_cap_eff: 0,
+                    new_cap_eff: 1u64 << 21,
+                },
+            ),
+            None
+        );
+
+        // 7. Shell with target_uid_max=0 is tracked and caught
+        let root_only_target = UidFilter {
+            target_uid_max: 0,
+            ..filter
+        };
+        assert_eq!(
+            classify_cap_escalation(
+                &root_only_target,
+                &CapEscalationInput {
+                    old_quad: CredUidQuad::uniform(AID_SHELL),
+                    new_quad: CredUidQuad::uniform(AID_SHELL),
+                    real_cred_uid: AID_SHELL,
+                    tid_had_root_origin: false,
+                    old_cap_eff: 0,
+                    new_cap_eff: 1u64 << 21,
+                },
+            ),
+            Some(AID_SHELL)
+        );
+    }
+
+    #[test]
+    fn classifies_seccomp_bypass() {
+        let filter = UidFilter::default_filter();
+
+        // 1. Armed SECCOMP_MODE_FILTER -> SECCOMP_MODE_DISABLED on tracked untrusted app
+        assert_eq!(
+            classify_seccomp_bypass(
+                &filter,
+                &SeccompBypassInput {
+                    quad: CredUidQuad::uniform(10_450),
+                    real_cred_uid: 10_450,
+                    tid_had_root_origin: false,
+                    was_seccomp_armed: true,
+                    cur_seccomp_mode: SECCOMP_MODE_DISABLED,
+                },
+            ),
+            Some(10_450)
+        );
+
+        // 2. Still in SECCOMP_MODE_FILTER or never armed -> None
+        assert_eq!(
+            classify_seccomp_bypass(
+                &filter,
+                &SeccompBypassInput {
+                    quad: CredUidQuad::uniform(10_450),
+                    real_cred_uid: 10_450,
+                    tid_had_root_origin: false,
+                    was_seccomp_armed: true,
+                    cur_seccomp_mode: SECCOMP_MODE_FILTER,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            classify_seccomp_bypass(
+                &filter,
+                &SeccompBypassInput {
+                    quad: CredUidQuad::uniform(10_450),
+                    real_cred_uid: 10_450,
+                    tid_had_root_origin: false,
+                    was_seccomp_armed: false,
+                    cur_seccomp_mode: SECCOMP_MODE_DISABLED,
+                },
+            ),
+            None
+        );
+
+        // 3. Root origin or privileged UID -> None
+        assert_eq!(
+            classify_seccomp_bypass(
+                &filter,
+                &SeccompBypassInput {
+                    quad: CredUidQuad::uniform(10_450),
+                    real_cred_uid: 10_450,
+                    tid_had_root_origin: true,
+                    was_seccomp_armed: true,
+                    cur_seccomp_mode: SECCOMP_MODE_DISABLED,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            classify_seccomp_bypass(
+                &filter,
+                &SeccompBypassInput {
+                    quad: CredUidQuad::uniform(0),
+                    real_cred_uid: 0,
+                    tid_had_root_origin: false,
+                    was_seccomp_armed: true,
+                    cur_seccomp_mode: SECCOMP_MODE_DISABLED,
+                },
+            ),
+            None
+        );
     }
 }

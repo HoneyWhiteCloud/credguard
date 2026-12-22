@@ -29,6 +29,8 @@ class ModelsAndPresetsTest {
             notifyMinSeverity = "info",
             autoAllowSelfAndManagers = true,
             autoAllowRootGrantedApps = false,
+            watchCapAndSeccomp = false,
+            watchAdbPersistence = false,
             enhancedMode = true,
             language = "zh-TW",
             allowedEscalationUids = listOf(10361, 10368),
@@ -47,18 +49,53 @@ class ModelsAndPresetsTest {
         assertEquals(0L, def.selinuxPollSecs)
         assertTrue(def.autoAllowSelfAndManagers)
         assertTrue(def.autoAllowRootGrantedApps)
+        assertTrue(def.watchCapAndSeccomp)
+        assertTrue(def.watchAdbPersistence)
 
         val strict = applyPreset(def, PresetId.STRICT)
         assertEquals(PresetId.STRICT, inferPreset(strict))
         assertTrue(strict.watchSystemUid)
         assertTrue(strict.enhancedMode)
         assertTrue(strict.watchRawSysExit)
+        assertTrue(strict.watchCapAndSeccomp)
+        assertTrue(strict.watchAdbPersistence)
 
         val minimal = applyPreset(def, PresetId.MINIMAL)
         assertEquals(PresetId.MINIMAL, inferPreset(minimal))
         assertTrue(minimal.watchedSyscalls.isEmpty())
         assertFalse(minimal.enhancedMode)
         assertFalse(minimal.watchRawSysExit)
+        assertTrue(minimal.watchCapAndSeccomp)
+        assertTrue(minimal.watchAdbPersistence)
+    }
+
+    @Test
+    fun eventRecordParsesP0EventsWithAuxFields() {
+        val capLine = """{"unix_ts_ms":1797597940671,"severity":"critical","event":"cap_escalation","reason":"dangerous_cap_gained","pid":1234,"tid":1234,"old_uid":10450,"new_uid":10450,"cap_old":"0x0000000000000000","cap_new":"0x0000008000200000","comm":"exploit","suppressed":false}"""
+        val capEv = EventRecord.fromJson(capLine)!!
+        assertEquals("cap_escalation", capEv.event)
+        assertEquals("dangerous_cap_gained", capEv.reason)
+        assertEquals("0x0000000000000000", capEv.capOld)
+        assertEquals("0x0000008000200000", capEv.capNew)
+
+        val persistLine = """{"unix_ts_ms":1797597940672,"severity":"critical","event":"root_persistence_tamper","reason":"written","aux_path":"/data/adb/service.d/evil.sh","suppressed":false}"""
+        val persistEv = EventRecord.fromJson(persistLine)!!
+        assertEquals("root_persistence_tamper", persistEv.event)
+        assertEquals("/data/adb/service.d/evil.sh", persistEv.auxPath)
+
+        val grantLine = """{"unix_ts_ms":1797597940673,"severity":"warn","event":"root_grant_changed","reason":"ksu_allowlist","old_uid":10210,"new_uid":0,"comm":"com.termux","aux_path":"/data/adb/ksu/.allowlist","suppressed":false}"""
+        val grantEv = EventRecord.fromJson(grantLine)!!
+        assertEquals("warn", grantEv.severity)
+        assertEquals("root_grant_changed", grantEv.event)
+        assertEquals(10210, grantEv.oldUid)
+        assertEquals("/data/adb/ksu/.allowlist", grantEv.auxPath)
+
+        val modCfgLine = """{"unix_ts_ms":1797597940674,"severity":"info","event":"module_config_changed","reason":"modified","aux_path":"/data/adb/modules/zygisksu/module.prop","suppressed":false}"""
+        val modCfgEv = EventRecord.fromJson(modCfgLine)!!
+        assertEquals("info", modCfgEv.severity)
+        assertEquals("module_config_changed", modCfgEv.event)
+        assertEquals("modified", modCfgEv.reason)
+        assertEquals("/data/adb/modules/zygisksu/module.prop", modCfgEv.auxPath)
     }
 
     @Test

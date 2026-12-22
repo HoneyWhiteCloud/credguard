@@ -133,6 +133,10 @@
     <string name="switch_priv_exec_desc">Detect daemon-spawned sh, /data/local/tmp exec, and unauthorized su domains</string>
     <string name="switch_log_all_priv_exec_title">Log All uid=0 execve (Debug)</string>
     <string name="switch_log_all_priv_exec_desc">Record routine root executions as info events (recommended off daily)</string>
+    <string name="switch_cap_seccomp_title">Capability &amp; Seccomp Escape Audit</string>
+    <string name="switch_cap_seccomp_desc">Detect non-UID effective capability gains and seccomp filter disarming (2 → 0)</string>
+    <string name="switch_adb_persistence_title">Watch /data/adb Persistence &amp; Grants</string>
+    <string name="switch_adb_persistence_desc">Monitor service.d, modules, config.toml, and Root allowlist additions via kernel inotify</string>
     <string name="switch_art_noise_title">Suppress ART Startup Noise</string>
     <string name="switch_art_noise_desc">Filter routine userfaultfd &amp; memfd_create calls from zygote64 / app_process64</string>
     <string name="label_watched_syscalls">High-Risk Syscall Probes (%1$d/%2$d)</string>
@@ -272,6 +276,11 @@
     <string name="notif_title_priv_exec">Suspicious Privileged Exec (%1$s)</string>
     <string name="notif_title_ktls">kTLS Socket Attach Detected</string>
     <string name="notif_title_integrity">System File Tampered (%1$s)</string>
+    <string name="notif_title_cap_escalation">Non-UID Capability Escalation</string>
+    <string name="notif_title_seccomp_bypass">Seccomp Filter Bypassed</string>
+    <string name="notif_title_root_persistence">/data/adb Persistence Tampered</string>
+    <string name="notif_title_root_grant_changed">New Root Grant Recorded</string>
+    <string name="notif_title_umh_tamper">Usermodehelper Sysctl Tampered</string>
     <string name="notif_title_test">CredGuard Test Alert</string>
     <string name="notif_body_test">Real-time critical alert notifications are working properly.</string>
 

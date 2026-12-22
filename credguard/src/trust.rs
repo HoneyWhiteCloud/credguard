@@ -96,6 +96,13 @@ pub struct AutoAllowEntry {
     pub source: &'static str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RootGrantDiff {
+    pub app_id: u32,
+    pub package: String,
+    pub source: &'static str,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertKey {
     pub size: Option<u32>,
@@ -190,6 +197,12 @@ pub struct TrustedRegistry {
     apk_index: Option<HashMap<String, PathBuf>>,
     /// Cached Magisk DB query results keyed by `magisk.db` stamp.
     magisk_cache: Option<(FileStamp, Option<u32>, Vec<u32>)>,
+    /// Snapshot of previously trusted non-self Root grant App IDs for runtime diff auditing.
+    prev_root_granted: HashMap<u32, (String, &'static str)>,
+    /// Whether the initial startup load has completed (prevents false `root_grant_changed` on boot).
+    initialized: bool,
+    /// Accumulated runtime diffs caught during lazy `maybe_reload()` or explicit `reload_and_diff()`.
+    pending_root_grant_diffs: Vec<RootGrantDiff>,
 }
 
 impl TrustedRegistry {
@@ -218,9 +231,30 @@ impl TrustedRegistry {
             apk_sig_cache: HashMap::new(),
             apk_index: None,
             magisk_cache: None,
+            prev_root_granted: HashMap::new(),
+            initialized: false,
+            pending_root_grant_diffs: Vec::new(),
         };
         reg.reload();
         reg
+    }
+
+    /// Forces a reload (bypassing throttle & Magisk stamp cache) and returns newly added Root grants.
+    pub fn reload_and_diff(&mut self) -> Vec<RootGrantDiff> {
+        self.magisk_cache = None;
+        self.reload();
+        self.take_root_grant_diffs()
+    }
+
+    /// Drains any pending runtime Root grant additions observed since the last drain.
+    pub fn take_root_grant_diffs(&mut self) -> Vec<RootGrantDiff> {
+        let mut out = std::mem::take(&mut self.pending_root_grant_diffs);
+        out.sort_by(|a, b| {
+            a.app_id
+                .cmp(&b.app_id)
+                .then_with(|| a.package.cmp(&b.package))
+        });
+        out
     }
 
     /// Checks whether `uid` belongs to an auto-allowlisted app, returning its source label.
@@ -501,6 +535,31 @@ impl TrustedRegistry {
                 }
             }
         }
+
+        let mut current_root_granted: HashMap<u32, (String, &'static str)> = HashMap::new();
+        for (&app_id, &(source, ref pkg)) in &self.direct_trusted {
+            if source != "self_app" {
+                current_root_granted.insert(app_id, (pkg.clone(), source));
+            }
+        }
+        if self.initialized {
+            for (&app_id, (pkg, source)) in &current_root_granted {
+                if !self.prev_root_granted.contains_key(&app_id)
+                    && !self
+                        .pending_root_grant_diffs
+                        .iter()
+                        .any(|d| d.app_id == app_id)
+                {
+                    self.pending_root_grant_diffs.push(RootGrantDiff {
+                        app_id,
+                        package: pkg.clone(),
+                        source,
+                    });
+                }
+            }
+        }
+        self.prev_root_granted = current_root_granted;
+        self.initialized = true;
 
         info!(
             "TrustedRegistry loaded {} direct trusted apps and {} manager cert keys",
@@ -1481,6 +1540,91 @@ mod tests {
                 Some("u:r:untrusted_app:s0")
             ),
             None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_and_diff_detects_new_root_grants_without_initial_noise() {
+        let dir = std::env::temp_dir().join(format!("credguard-trust-diff-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let packages_list = dir.join("packages.list");
+        fs::write(
+            &packages_list,
+            "com.credguard.app 10361 0 /data/user/0/com.credguard.app default\n\
+             com.termux 10210 0 /data/user/0/com.termux default\n\
+             bin.mt.plus 10220 0 /data/user/0/bin.mt.plus default\n",
+        )
+        .unwrap();
+
+        let ksu_allowlist = dir.join(".allowlist");
+        let mut ksu_bin = Vec::new();
+        ksu_bin.extend_from_slice(&KSU_ALLOWLIST_MAGIC.to_le_bytes());
+        ksu_bin.extend_from_slice(&4u32.to_le_bytes());
+        fs::write(&ksu_allowlist, &ksu_bin).unwrap();
+
+        let apatch_cfg = dir.join("package_config");
+        fs::write(&apatch_cfg, "pkg,exclude,allow,uid,to_uid,sctx\n").unwrap();
+
+        let paths = TrustPaths {
+            packages_list,
+            data_app_dir: dir.join("app"),
+            ksu_dynamic_manager: dir.join("none0"),
+            ksu_dynamic_manager_alt: dir.join("none1"),
+            ksu_dynamic_managers_bin: dir.join("none2"),
+            ksu_allowlist: ksu_allowlist.clone(),
+            apatch_package_config: apatch_cfg.clone(),
+            magisk_db: dir.join("none5"),
+            magisk_bin: dir.join("none6"),
+        };
+
+        let cfg = Config::default();
+        let mut reg = TrustedRegistry::new(&cfg, paths);
+
+        // Initial load must never emit startup grants as runtime diffs
+        assert!(reg.take_root_grant_diffs().is_empty());
+        assert!(reg.reload_and_diff().is_empty());
+
+        // Append newly granted com.termux to KSU .allowlist
+        let mut entry = vec![0u8; 776];
+        entry[0..4].copy_from_slice(&2u32.to_le_bytes());
+        entry[4..4 + "com.termux".len()].copy_from_slice(b"com.termux");
+        entry[260..264].copy_from_slice(&10_210i32.to_le_bytes());
+        entry[264] = 1;
+        ksu_bin.extend_from_slice(&entry);
+        fs::write(&ksu_allowlist, &ksu_bin).unwrap();
+
+        let diffs = reg.reload_and_diff();
+        assert_eq!(
+            diffs,
+            vec![RootGrantDiff {
+                app_id: 10_210,
+                package: "com.termux".to_string(),
+                source: "ksu_allowlist",
+            }]
+        );
+        // Subsequent idempotent reload produces no duplicate diffs
+        assert!(reg.reload_and_diff().is_empty());
+
+        // Even if check_uid() races ahead of inotify and triggers maybe_reload(), the diff is queued!
+        reg.last_refresh_check = None;
+        fs::write(
+            &apatch_cfg,
+            "pkg,exclude,allow,uid,to_uid,sctx\nbin.mt.plus,0,1,10220,0,u:r:magisk:s0\n",
+        )
+        .unwrap();
+        assert_eq!(reg.check_uid(10_220), Some("apatch_allowlist"));
+        let queued = reg.take_root_grant_diffs();
+        assert_eq!(
+            queued,
+            vec![RootGrantDiff {
+                app_id: 10_220,
+                package: "bin.mt.plus".to_string(),
+                source: "apatch_allowlist",
+            }]
         );
 
         let _ = fs::remove_dir_all(&dir);

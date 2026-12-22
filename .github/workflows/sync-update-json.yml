@@ -18,7 +18,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       github.event_name == 'workflow_call' ||
-      (!github.event.release.draft && !github.event.release.prerelease)
+      (!github.event.release.draft && !github.event.release.prerelease && !contains(github.event.release.name, '[S]'))
     runs-on: ubuntu-latest
     steps:
       - name: Checkout main branch
@@ -45,6 +45,9 @@ jobs:
           import sys
           import urllib.request
           import zipfile
+
+          sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+          import neuro_channel
 
           repo = os.environ["REPO"]
           proc = subprocess.run(
@@ -132,7 +135,7 @@ jobs:
           changelog_text = (
               changelog_path.read_text(encoding="utf-8")
               if changelog_path.is_file()
-              else "# Changelog / 更新日志\n\n"
+              else "# Changelog\n\n"
           )
           heading_pattern = re.compile(
               rf"^##\s+\[?{re.escape(version)}\]?(?:\s|$)", re.MULTILINE
@@ -145,32 +148,23 @@ jobs:
                   lines = lines[1:]
               cleaned = "\n".join(lines).strip()
               cleaned = re.split(
-                  r"\n---\s*\n+##\s*(?:📦\s*)?(?:安装与校验|刷入说明|Installation)",
+                  r"\n---\s*\n+##\s*(?:📦\s*)?(?:Installation\b[^\n]*)",
                   cleaned,
                   maxsplit=1,
               )[0].strip()
               if cleaned:
                   release_name = (release.get("name") or "").strip()
-                  channel_match = re.search(r"(\[[ACMDES]\][^\n]*)$", release_name)
-                  if channel_match:
-                      channel_suffix = channel_match.group(1).strip()
-                  elif re.search(r"-(?:rc|beta)(?:\.\d+)?$", version, re.IGNORECASE):
-                      channel_suffix = "[D] 多巴胺版 · Dopamine (Preview)"
-                  elif re.search(r"-alpha\.0\.\d{8}$", version, re.IGNORECASE):
-                      channel_suffix = "[C] 皮质醇版 · Cortisol (Canary)"
-                  elif re.search(r"-alpha\.\d{8}$", version, re.IGNORECASE):
-                      channel_suffix = "[M] 褪黑素版 · Melatonin (Nightly)"
-                  elif re.search(r"-alpha(?:\.\d+)?$", version, re.IGNORECASE):
-                      channel_suffix = "[A] 肾上腺素版 · Adrenaline (Hotfix)"
-                  else:
-                      channel_suffix = "[E] 内啡肽版 · Endorphin (Stable)"
+                  channel_suffix = neuro_channel.resolve_changelog_channel_suffix(
+                      version=version,
+                      release_name=release_name,
+                  )
                   changelog_entry = f"## {version} {channel_suffix}\n\n{cleaned}\n\n---\n\n"
                   header_match = re.match(r"^#\s+[^\n]+\n+", changelog_text)
                   if header_match:
                       idx = header_match.end()
                       changelog_text = changelog_text[:idx] + changelog_entry + changelog_text[idx:]
                   else:
-                      changelog_text = f"# Changelog / 更新日志\n\n{changelog_entry}{changelog_text}"
+                      changelog_text = f"# Changelog\n\n{changelog_entry}{changelog_text}"
                   changelog_path.write_text(changelog_text, encoding="utf-8", newline="\n")
                   print(f"Prepended {version} release notes to CHANGELOG.md")
 
@@ -226,7 +220,7 @@ jobs:
               base_cl_text = (
                   base_cl_proc.stdout.decode("utf-8")
                   if base_cl_exists
-                  else "# Changelog / 更新日志\n\n"
+                  else "# Changelog\n\n"
               )
               new_cl_text = base_cl_text
               if changelog_entry and not heading_pattern.search(base_cl_text):
@@ -235,7 +229,7 @@ jobs:
                       idx = header_match.end()
                       new_cl_text = base_cl_text[:idx] + changelog_entry + base_cl_text[idx:]
                   else:
-                      new_cl_text = f"# Changelog / 更新日志\n\n{changelog_entry}{base_cl_text}"
+                      new_cl_text = f"# Changelog\n\n{changelog_entry}{base_cl_text}"
               new_cl_bytes = new_cl_text.encode("utf-8")
               if (not base_cl_exists and changelog_entry) or (
                   base_cl_exists and new_cl_bytes != base_cl_proc.stdout

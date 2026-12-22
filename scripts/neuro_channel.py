@@ -2,12 +2,12 @@
 """Neuro-Channel Release Spec validator, versionCode calculator, version syncer, and notes composer.
 
 Strictly implements the six-channel Neuro-Channel Release Spec (A / C / M / D / E / S):
-  - A: 肾上腺素版 · Adrenaline (Hotfix) — NEVER "Epinephrine"
-  - C: 皮质醇版   · Cortisol   (Canary)
-  - M: 褪黑素版   · Melatonin  (Nightly)
-  - D: 多巴胺版   · Dopamine   (Preview)
-  - E: 内啡肽版   · Endorphin  (Stable)
-  - S: 血清素版   · Serotonin  (LTS)
+  - A: Adrenaline (Hotfix) — NEVER "Epinephrine"
+  - C: Cortisol   (Canary)
+  - M: Melatonin  (Nightly)
+  - D: Dopamine   (Preview)
+  - E: Endorphin  (Stable)
+  - S: Serotonin  (LTS)
 """
 
 from __future__ import annotations
@@ -24,10 +24,13 @@ import sys
 from typing import Optional
 
 
+PROJECT_NAME = "CredGuard"
+CJK_RE = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]")
+
+
 @dataclasses.dataclass(frozen=True)
 class ChannelSpec:
     code: str
-    zh: str
     en: str
     anchor: str
     slug: str
@@ -36,14 +39,18 @@ class ChannelSpec:
     def badge(self) -> str:
         return f"[{self.code}]"
 
+    @property
+    def suffix(self) -> str:
+        return f"[{self.code}] {self.en} ({self.anchor})"
+
 
 CHANNELS: dict[str, ChannelSpec] = {
-    "A": ChannelSpec("A", "肾上腺素版", "Adrenaline", "Hotfix", "adrenaline"),
-    "C": ChannelSpec("C", "皮质醇版", "Cortisol", "Canary", "cortisol"),
-    "M": ChannelSpec("M", "褪黑素版", "Melatonin", "Nightly", "melatonin"),
-    "D": ChannelSpec("D", "多巴胺版", "Dopamine", "Preview", "dopamine"),
-    "E": ChannelSpec("E", "内啡肽版", "Endorphin", "Stable", "endorphin"),
-    "S": ChannelSpec("S", "血清素版", "Serotonin", "LTS", "serotonin"),
+    "A": ChannelSpec("A", "Adrenaline", "Hotfix", "adrenaline"),
+    "C": ChannelSpec("C", "Cortisol", "Canary", "cortisol"),
+    "M": ChannelSpec("M", "Melatonin", "Nightly", "melatonin"),
+    "D": ChannelSpec("D", "Dopamine", "Preview", "dopamine"),
+    "E": ChannelSpec("E", "Endorphin", "Stable", "endorphin"),
+    "S": ChannelSpec("S", "Serotonin", "LTS", "serotonin"),
 }
 
 CHANNEL_ALIASES: dict[str, str] = {
@@ -308,8 +315,38 @@ def validate_channel_tag_compatibility(channel_code: str, parsed: ParsedSemVer) 
         raise ValueError(f"Unsupported channel code: {channel_code!r}")
 
 
-def format_release_title(semver_version: str, channel: ChannelSpec) -> str:
-    return f"{semver_version} {channel.badge} {channel.zh} · {channel.en} ({channel.anchor})"
+def format_channel_suffix(channel: ChannelSpec) -> str:
+    return channel.suffix
+
+
+def format_release_title(
+    semver_version: str, channel: ChannelSpec, project_name: str = PROJECT_NAME
+) -> str:
+    return f"{project_name} {semver_version} {format_channel_suffix(channel)}"
+
+
+def resolve_changelog_channel_suffix(version: str, release_name: str = "") -> str:
+    """Normalize a version/release title into a pure-English CHANGELOG heading suffix."""
+    cleaned_ver = (version or "").strip()
+    cleaned_name = (release_name or "").strip()
+    badge = extract_explicit_badge(cleaned_name)
+    if badge and badge in CHANNELS:
+        return CHANNELS[badge].suffix
+    if cleaned_ver:
+        try:
+            parsed = parse_semver_tag(cleaned_ver)
+            default_code = {
+                "canary": "C",
+                "nightly": "M",
+                "beta": "D",
+                "rc": "D",
+                "alpha": "A",
+                "plain": "E",
+            }[parsed.shape]
+            return CHANNELS[default_code].suffix
+        except ValueError:
+            pass
+    return CHANNELS["E"].suffix
 
 
 def read_git_annotated_tag_message(tag: str) -> tuple[str, str]:
@@ -614,22 +651,31 @@ def sync_project_versions(resolved: ResolvedRelease, repo_root: pathlib.Path) ->
 def channel_preamble(channel: ChannelSpec) -> str:
     if channel.code == "C":
         return (
-            "> **通道提示**：本版本属于 **[C] 皮质醇版 · Cortisol (Canary)** 最前沿探雷构建，极不稳定且可能随时应激翻车。"
-            "**严禁用于主力设备**，刷入前请务必做好完整数据与 `/data/adb/credguard/config.toml` 备份。"
+            "> [!CAUTION]\n"
+            f"> **{channel.suffix} — Risk Notice**\n"
+            "> Cutting-edge experimental CI build that may be unstable. "
+            "**Do not use on primary devices**; back up your data and `/data/adb/credguard/config.toml` before flashing."
         )
     if channel.code == "M":
         return (
-            "> **通道提示**：本版本属于 **[M] 褪黑素版 · Melatonin (Nightly)** 每日自动打包构建，包含主干最新提交但未经完整回归测试。"
-            "**不建议直接用于主力环境**，升级前请先备份 `/data/adb/credguard/config.toml` 与审计日志。"
+            "> [!WARNING]\n"
+            f"> **{channel.suffix} — Risk Notice**\n"
+            "> Automated nightly CI build from the latest `main` commits without full regression testing. "
+            "**Not recommended for primary devices**; back up `/data/adb/credguard/config.toml` and audit logs before upgrading."
         )
     if channel.code == "D":
         return (
-            "> **通道提示**：本版本属于 **[D] 多巴胺版 · Dopamine (Preview)** 预览通道，包含最新特性且基本可用，但仍可能存在边缘兼容性风险。"
-            "**不建议直接用于主力环境**，升级前请先备份 `/data/adb/credguard/config.toml` 与审计日志。"
+            "> [!IMPORTANT]\n"
+            f"> **{channel.suffix} — Preview Notice**\n"
+            "> Early preview release for testing upcoming features. Generally usable but may carry edge-case compatibility risks; "
+            "**avoid mission-critical daily drivers** and back up `/data/adb/credguard/config.toml` before upgrading."
         )
     if channel.code == "A":
         return (
-            "> **通道提示**：本版本属于 **[A] 肾上腺素版 · Adrenaline (Hotfix)** 应急热修复版本，用于快速修复致命崩溃或高危安全缺陷，请核对下方受影响版本范围并尽快更新。"
+            "> [!IMPORTANT]\n"
+            f"> **{channel.suffix} — Hotfix Notice**\n"
+            "> Emergency hotfix release addressing a critical crash or high-severity security defect. "
+            "Review the affected version scope below and upgrade promptly."
         )
     return ""
 
@@ -638,10 +684,10 @@ def ensure_channel_preamble(body: str, channel: ChannelSpec) -> str:
     reject_epinephrine(body, "release notes")
     stripped = body.strip()
     if channel.code in ("C", "M", "D"):
-        if not re.search(r"(通道提示|Channel Notice|不建议.*主力|严禁.*主力)", stripped, re.IGNORECASE):
+        if not re.search(r"(Risk Notice|Preview Notice|Channel Notice|Not recommended for primary|Do not use on primary)", stripped, re.IGNORECASE):
             return f"{channel_preamble(channel)}\n\n{stripped}".strip()
     elif channel.code == "A":
-        if not re.search(r"(通道提示|Hotfix|热修|肾上腺素|Adrenaline)", stripped, re.IGNORECASE):
+        if not re.search(r"(Hotfix Notice|Channel Notice|Hotfix|Adrenaline)", stripped, re.IGNORECASE):
             return f"{channel_preamble(channel)}\n\n{stripped}".strip()
     return stripped
 
@@ -747,7 +793,7 @@ def compose_release_notes(
             text=True,
             capture_output=True,
         ).stdout.strip()
-        notes = "### Highlights / 更新内容\n" + (commits or f"- Build {semver_version}")
+        notes = "### Highlights\n" + (commits or f"- Build {semver_version}")
 
     notes = ensure_channel_preamble(notes, channel)
 
@@ -757,9 +803,9 @@ def compose_release_notes(
 
     asset_rows: list[str] = []
     for fname, desc_text in (
-        (mod_zip, "纯后端 eBPF 守护模块（Magisk / KernelSU / ReSukiSU / APatch）"),
-        (app_apk, "原生控制端与告警 App（`com.credguard.app`，零 `INTERNET` 权限）"),
-        (probe_apk, "*(可选)* 无害边界测试靶机 App（`com.credguard.probe`）"),
+        (mod_zip, "Backend eBPF monitor module (Magisk / KernelSU / ReSukiSU / APatch)"),
+        (app_apk, "Native control & alert app (`com.credguard.app`, zero `INTERNET` permission)"),
+        (probe_apk, "*(Optional)* Benign boundary test probe app (`com.credguard.probe`)"),
     ):
         fpath = dist_dir / fname
         digest = f"`{sha256_file(fpath)}`" if fpath.is_file() else "_(not generated)_"
@@ -773,16 +819,16 @@ def compose_release_notes(
 
     footer = (
         f"\n\n---\n\n"
-        f"## 📦 安装与校验 / Installation (`versionCode={version_code}`, `{channel.badge} {channel.en}`)\n\n"
-        f"| 产物 / Artifact | 用途 / Description | SHA-256 |\n"
+        f"## Installation (`versionCode={version_code}`, `{channel.suffix}`)\n\n"
+        f"| Artifact | Description | SHA-256 |\n"
         f"| :--- | :--- | :--- |\n"
         + "\n".join(asset_rows)
         + "\n\n"
-        f"1. 在 Root 管理器（KernelSU / BakaSU / SukiSU / APatch / Magisk）中刷入 `{mod_zip}` 并**重启设备**（升级将自动保留 `/data/adb/credguard/config.toml`）。\n"
-        f"2. 安装 `{app_apk}`，授予 Root 与通知权限后点击 **「测试通知」** 验收全链路唤醒。\n"
-        f"3. *(可选)* 安装 `{probe_apk}` 验证普通应用沙箱下的高危行为捕获，验收完毕可直接卸载。\n"
+        f"1. Flash `{mod_zip}` in your Root manager (KernelSU / BakaSU / SukiSU / APatch / Magisk) and **reboot** (upgrades automatically preserve `/data/adb/credguard/config.toml`).\n"
+        f"2. Install `{app_apk}`, grant Root and notification permissions, and tap **Test Notification** to verify end-to-end alert delivery.\n"
+        f"3. *(Optional)* Install `{probe_apk}` to verify high-risk behavior capture under a standard app sandbox; uninstall when finished.\n"
         f"{verify_line}"
-        f"- 完整校验清单见附带的 `SHA256SUMS.txt`。\n"
+        f"- Full checksum manifest is attached in `SHA256SUMS.txt`.\n"
     )
     return notes + footer
 
@@ -838,21 +884,21 @@ def run_self_test() -> None:
             f"{ordered_tags[i + 1]}={codes[i + 1]}"
         )
 
-    # 4. Verify channel resolution, flags, and dual-anchor titles
+    # 4. Verify channel resolution, flags, and pure-English titles (zero CJK)
     r_stable = resolve_release(tag="v1.2.0", channel_input="auto", allow_git=False)
     assert r_stable.channel.code == "E"
     assert not r_stable.is_prerelease and r_stable.make_latest == "true"
-    assert r_stable.release_title == "v1.2.0 [E] 内啡肽版 · Endorphin (Stable)"
+    assert r_stable.release_title == "CredGuard v1.2.0 [E] Endorphin (Stable)"
 
     r_preview = resolve_release(tag="v1.3.0-rc.1", channel_input="auto", allow_git=False)
     assert r_preview.channel.code == "D"
     assert r_preview.is_prerelease and r_preview.make_latest == "false"
-    assert r_preview.release_title == "v1.3.0-rc.1 [D] 多巴胺版 · Dopamine (Preview)"
+    assert r_preview.release_title == "CredGuard v1.3.0-rc.1 [D] Dopamine (Preview)"
 
     r_hotfix_stable = resolve_release(tag="v1.2.1", channel_input="A", allow_git=False)
     assert r_hotfix_stable.channel.code == "A"
     assert not r_hotfix_stable.is_prerelease and r_hotfix_stable.make_latest == "legacy"
-    assert r_hotfix_stable.release_title == "v1.2.1 [A] 肾上腺素版 · Adrenaline (Hotfix)"
+    assert r_hotfix_stable.release_title == "CredGuard v1.2.1 [A] Adrenaline (Hotfix)"
 
     r_hotfix_pre = resolve_release(tag="v1.3.0-rc.2", channel_input="adrenaline", allow_git=False)
     assert r_hotfix_pre.channel.code == "A"
@@ -861,15 +907,17 @@ def run_self_test() -> None:
     r_lts = resolve_release(tag="v1.2.2", channel_input="auto", branch="lts/v1.2", allow_git=False)
     assert r_lts.channel.code == "S"
     assert not r_lts.is_prerelease and r_lts.make_latest == "false"
-    assert r_lts.release_title == "v1.2.2 [S] 血清素版 · Serotonin (LTS)"
+    assert r_lts.release_title == "CredGuard v1.2.2 [S] Serotonin (LTS)"
 
     r_nightly = resolve_release(tag="v0.5.0-alpha.20261220", channel_input="auto", allow_git=False)
     assert r_nightly.channel.code == "M"
     assert r_nightly.is_prerelease and r_nightly.make_latest == "false"
+    assert r_nightly.release_title == "CredGuard v0.5.0-alpha.20261220 [M] Melatonin (Nightly)"
 
     r_canary = resolve_release(tag="v0.5.0-alpha.0.20261220", channel_input="auto", allow_git=False)
     assert r_canary.channel.code == "C"
     assert r_canary.is_prerelease and r_canary.make_latest == "false"
+    assert r_canary.release_title == "CredGuard v0.5.0-alpha.0.20261220 [C] Cortisol (Canary)"
 
     # 4b. Verify rolling mode with immutable dated SemVer tags (--dated-tag)
     r_nightly_dated = resolve_release(
@@ -882,6 +930,7 @@ def run_self_test() -> None:
     assert r_nightly_dated.channel.code == "M"
     assert r_nightly_dated.release_tag == r_nightly_dated.semver_version
     assert r_nightly_dated.release_tag.endswith("-alpha.20261222")
+    assert r_nightly_dated.release_title == f"CredGuard {r_nightly_dated.semver_version} [M] Melatonin (Nightly)"
     assert r_nightly_dated.is_prerelease and r_nightly_dated.make_latest == "false"
 
     r_canary_dated = resolve_release(
@@ -894,6 +943,7 @@ def run_self_test() -> None:
     assert r_canary_dated.channel.code == "C"
     assert r_canary_dated.release_tag == r_canary_dated.semver_version
     assert r_canary_dated.release_tag.endswith("-alpha.0.20261222")
+    assert r_canary_dated.release_title == f"CredGuard {r_canary_dated.semver_version} [C] Cortisol (Canary)"
     assert r_canary_dated.is_prerelease and r_canary_dated.make_latest == "false"
 
     r_nightly_legacy = resolve_release(
@@ -912,14 +962,23 @@ def run_self_test() -> None:
     except ValueError:
         pass
 
-    # 6. Verify preamble enforcement on C / M / D / A
-    for code in ("C", "M", "D", "A"):
-        rendered = ensure_channel_preamble("- Fix crash", CHANNELS[code])
-        assert "通道提示" in rendered, f"Missing risk/hotfix preamble for [{code}]"
+    # 6. Verify pure-English preamble & zero CJK across all generated release titles, preambles, and changelog suffixes
+    for code, ch in CHANNELS.items():
+        title = format_release_title("v1.0.0", ch)
+        assert not CJK_RE.search(title), f"CJK detected in release title for [{code}]: {title}"
+        pre = channel_preamble(ch)
+        assert not CJK_RE.search(pre), f"CJK detected in preamble for [{code}]: {pre}"
+        if code in ("C", "M", "D", "A"):
+            rendered = ensure_channel_preamble("- Fix crash", ch)
+            assert "Notice" in rendered, f"Missing risk/hotfix preamble for [{code}]"
+            assert not CJK_RE.search(rendered), f"CJK detected in rendered preamble for [{code}]"
 
-    # 7. Verify existing callout is not duplicated
-    existing = "> **通道提示**：自定义提示\n\n- Something"
+    # 7. Verify existing callout is not duplicated and changelog suffix normalization is pure English
+    existing = "> [!IMPORTANT]\n> **[D] Dopamine (Preview) — Preview Notice**\n\n- Something"
     assert ensure_channel_preamble(existing, CHANNELS["D"]) == existing
+    assert resolve_changelog_channel_suffix("v0.4.0-beta.1", "CredGuard v0.4.0-beta.1 [D] Dopamine (Preview)") == "[D] Dopamine (Preview)"
+    assert resolve_changelog_channel_suffix("v0.4.0", "CredGuard v0.4.0 [E] Endorphin (Stable)") == "[E] Endorphin (Stable)"
+    assert resolve_changelog_channel_suffix("v0.4.1", "CredGuard v0.4.1 [S] Serotonin (LTS)") == "[S] Serotonin (LTS)"
 
     print("neuro_channel.py self-test: ALL PASSED (A/C/M/D/E/S spec verified)")
 

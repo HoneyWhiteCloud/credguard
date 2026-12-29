@@ -162,7 +162,8 @@ class MainActivity : Activity() {
                 )
                 headerRow.addView(
                     makeButton(getString(R.string.probe_btn_clear), "#232B35", "#C5D0DA") {
-                        logView.text = "${getString(R.string.probe_log_hint_cleared)}\n"
+                        logView.setText(R.string.probe_log_hint_cleared)
+                        logView.append("\n")
                     },
                 )
                 addView(headerRow)
@@ -171,7 +172,8 @@ class MainActivity : Activity() {
                     typeface = Typeface.MONOSPACE
                     textSize = 11.5f
                     setTextColor(Color.parseColor("#D5E1EC"))
-                    text = "${getString(R.string.probe_log_hint_ready)}\n"
+                    setText(R.string.probe_log_hint_ready)
+                    append("\n")
                     setPadding(0, dp(10), 0, 0)
                     setTextIsSelectable(true)
                 }

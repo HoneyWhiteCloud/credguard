@@ -14,6 +14,9 @@ import com.credguard.app.R
 import com.credguard.app.data.AppInfoResolver
 import com.credguard.app.data.AutoAllowEntry
 import com.credguard.app.data.CredGuardConfig
+import com.credguard.app.data.ConfigBackup
+import com.credguard.app.data.mergeAllowlists
+import com.credguard.app.ui.designsystem.ThemeTraits
 import com.credguard.app.data.CredGuardRepository
 import com.credguard.app.data.DaemonStatus
 import com.credguard.app.data.EventRecord
@@ -24,13 +27,14 @@ import com.credguard.app.data.PresetId
 import com.credguard.app.data.ResolvedAppInfo
 import com.credguard.app.data.RootCheck
 import com.credguard.app.data.RootShell
-import com.credguard.app.data.applyPreset
 import com.credguard.app.data.changedKeyCount
 import com.credguard.app.notify.NotificationHelper
 import com.credguard.app.util.AppPreferences
 import com.credguard.app.util.AppUiPreferences
 import com.credguard.app.util.LocaleHelper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -49,14 +53,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-enum class EventFilter(@StringRes val labelRes: Int) {
+enum class EventFilter(@param:StringRes val labelRes: Int) {
     ALL(R.string.filter_all),
     CRITICAL(R.string.filter_critical),
     INFO(R.string.filter_info),
     SUPPRESSED(R.string.filter_suppressed),
 }
 
-enum class LogSourceTab(@StringRes val labelRes: Int) {
+enum class LogSourceTab(@param:StringRes val labelRes: Int) {
     EVENTS(R.string.log_tab_events),
     BY_APP(R.string.log_tab_by_app),
     DAEMON(R.string.log_tab_daemon),
@@ -81,25 +85,32 @@ data class SnackbarNotice(
 /** Pending confirmation for irreversible / security-sensitive actions. */
 sealed interface ConfirmRequest {
     data object StopDaemon : ConfirmRequest
-    data class ClearEvents(val total: Int, val critical: Int) : ConfirmRequest
+    data class ClearEvents(val currentLog: Int, val loaded: Int, val loadedCritical: Int) : ConfirmRequest
     data class ResetBaseline(val tamperedPaths: List<String>) : ConfirmRequest
-    data class PruneHistory(val estimated: Int) : ConfirmRequest
+    data object PruneHistory : ConfirmRequest
     data class AllowUid(
         val uid: Int,
         val label: String,
         val packageName: String?,
         val escalationCount: Int,
     ) : ConfirmRequest
-    data class LeaveUnsaved(val changedCount: Int) : ConfirmRequest
+    data class LeaveUnsaved(val changedCount: Int, val action: SaveAction = SaveAction.HOT_RELOAD) : ConfirmRequest
 }
 
-data class ValidationIssue(@StringRes val messageRes: Int, val args: List<Any> = emptyList())
+enum class SaveAction(@param:StringRes val label: Int, @param:StringRes val hint: Int) {
+    SAVE(R.string.cg_save, R.string.cg_stopped_save),
+    HOT_RELOAD(R.string.cg_reload, R.string.cg_keep_hooks),
+    REATTACH(R.string.cg_reattach, R.string.rd_unsaved_restart_hint),
+}
+
+data class ValidationIssue(@param:StringRes val messageRes: Int, val args: List<Any> = emptyList())
 
 /** Cross-field validation that the per-field inputs cannot express. */
 fun CredGuardConfig.validate(): List<ValidationIssue> = buildList {
     if (uidMin > uidMax) {
         add(ValidationIssue(R.string.rd_err_uid_range, listOf(uidMin, uidMax)))
     }
+    if (!validNotifyPackage) add(ValidationIssue(R.string.cfg_invalid_package))
     // Only real filesystem lists are checked: suspicious_exec_prefixes legitimately contains
     // non-path prefixes such as "memfd:".
     (integrityFiles + allowedEscalationExes)
@@ -122,6 +133,11 @@ data class CredGuardUiState(
     val rootChecking: Boolean = false,
     val notificationsGranted: Boolean = true,
     val loading: Boolean = true,
+    val statusReadFailed: Boolean = false,
+    val logsReadFailed: Boolean = false,
+    val configLoaded: Boolean = false,
+    val exitAfterSave: Boolean = false,
+    val invalidNumbers: Map<Int, String> = emptyMap(),
     val refreshingLogs: Boolean = false,
     val busyMessage: String? = null,
     val status: DaemonStatus = DaemonStatus(),
@@ -140,6 +156,36 @@ data class CredGuardUiState(
     /** Event to scroll to + expand on the Logs tab (from a notification or the Overview). */
     val focusEventKey: String? = null,
 ) {
+    fun selectVisibleTab(tab: MainTab): CredGuardUiState =
+        copy(
+            selectedTab = if (!appPrefs.appearance.expertMode && tab == MainTab.POLICY) MainTab.SCOPE else tab,
+            focusEventKey = if (tab == MainTab.LOGS) focusEventKey else null,
+        )
+
+    internal fun withPreferences(prefs: AppUiPreferences): CredGuardUiState =
+        copy(appPrefs = prefs).selectVisibleTab(selectedTab)
+
+    val saveAction: SaveAction
+        get() = when {
+            !status.running -> SaveAction.SAVE
+            !status.supportsHotReload || draftConfig.requiresReattach(savedConfig) -> SaveAction.REATTACH
+            else -> SaveAction.HOT_RELOAD
+        }
+
+    val configReady: Boolean
+        get() = configLoaded && rootGranted == true && status.moduleInstalled && !statusReadFailed
+
+    val rootIssueBody: Int
+        get() = when (rootCheck) {
+            RootCheck.TIMEOUT -> R.string.rd_root_timeout_body
+            RootCheck.UNAVAILABLE -> R.string.rd_root_unavailable_body
+            RootCheck.DENIED -> R.string.rd_root_denied_body
+            else -> R.string.banner_no_root_body
+        }
+
+    val hasEdits: Boolean
+        get() = isDirty || invalidNumbers.isNotEmpty()
+
     val isDirty: Boolean
         get() = savedConfig != draftConfig
 
@@ -148,7 +194,39 @@ data class CredGuardUiState(
     }
 
     val validationIssues: List<ValidationIssue> by lazy { draftConfig.validate() }
+
+    fun withDraft(next: CredGuardConfig): CredGuardUiState {
+        // A shortcut can replace a number while its editor is off screen.
+        val invalid = invalidNumbers.filterKeys { id ->
+            when (id) {
+                R.string.input_uid_min -> draftConfig.uidMin == next.uidMin
+                R.string.input_uid_max -> draftConfig.uidMax == next.uidMax
+                R.string.input_target_uid_max -> draftConfig.targetUidMax == next.targetUidMax
+                R.string.input_rate_limit_secs -> draftConfig.rateLimitSecs == next.rateLimitSecs
+                R.string.cfg_selinux_poll -> draftConfig.selinuxPollSecs == next.selinuxPollSecs
+                R.string.input_integrity_poll_secs -> draftConfig.integrityPollSecs == next.integrityPollSecs
+                else -> true
+            }
+        }
+        return copy(draftConfig = next, invalidNumbers = invalid)
+    }
 }
+
+/** Explicit event navigation supersedes pending modal actions, never the user's draft. */
+internal fun CredGuardUiState.openEventList(eventId: String?) = copy(
+    selectedTab = MainTab.LOGS,
+    logSource = LogSourceTab.EVENTS,
+    eventFilter = EventFilter.ALL,
+    hideSuppressed = false,
+    searchQuery = "",
+    focusEventKey = eventId?.takeIf { it.isNotBlank() },
+    showSplash = false,
+    showSettings = false,
+    showProjectAbout = false,
+    confirm = null,
+    showTestNotifyChoice = false,
+    showExportSheet = false,
+)
 
 class CredGuardViewModel(
     application: Application,
@@ -162,10 +240,11 @@ class CredGuardViewModel(
         CredGuardUiState(
             selectedTab = savedState.get<String>(KEY_TAB)
                 ?.let { name -> MainTab.entries.firstOrNull { it.name == name } }
-                ?: MainTab.OVERVIEW,
+                ?.takeIf { it != MainTab.POLICY || initialPrefs.appearance.expertMode } ?: MainTab.OVERVIEW,
             appPrefs = initialPrefs,
             showSplash = initialPrefs.showSplashAnimation,
             hideSuppressed = initialPrefs.defaultHideSuppressed,
+            invalidNumbers = savedState.get<HashMap<Int, String>>(KEY_INVALID).orEmpty(),
             draftConfig = restoredDraft ?: CredGuardConfig(),
         ),
     )
@@ -174,6 +253,11 @@ class CredGuardViewModel(
     private val _snackbars = Channel<SnackbarNotice>(Channel.BUFFERED)
     val snackbars: Flow<SnackbarNotice> = _snackbars.receiveAsFlow()
 
+    private var logRefresh: Job? = null
+    private var refreshJob: Job? = null
+    private var labelLocales = localizedContext().resources.configuration.locales
+    private var pendingLogRefresh = false
+    private var editSession = 0L
     private var hasCompletedInitialLoad = false
     private var pendingRestoreNotice = restoredDraft != null
 
@@ -195,6 +279,11 @@ class CredGuardViewModel(
         }
         viewModelScope.launch {
             _uiState.map { it.selectedTab }.distinctUntilChanged().collect { savedState[KEY_TAB] = it.name }
+        }
+        viewModelScope.launch {
+            _uiState.map { it.invalidNumbers }.distinctUntilChanged().collect {
+                savedState[KEY_INVALID] = HashMap(it)
+            }
         }
         refreshAll()
     }
@@ -218,6 +307,8 @@ class CredGuardViewModel(
     }
 
     private fun humanizeError(err: Throwable): String {
+        if (err is CredGuardRepository.LogLockUnavailable) return str(R.string.cg_log_busy)
+        if (err is CredGuardRepository.ModuleUpgradeRequired) return str(R.string.cg_module_upgrade)
         val raw = err.message.orEmpty().trim()
         return when {
             raw.contains("timed out", ignoreCase = true) -> str(R.string.rd_err_timeout)
@@ -267,7 +358,7 @@ class CredGuardViewModel(
     }
 
     fun selectTab(tab: MainTab) {
-        _uiState.update { it.copy(selectedTab = tab) }
+        _uiState.update { it.selectVisibleTab(tab) }
     }
 
     fun setShowExportSheet(show: Boolean) {
@@ -276,8 +367,25 @@ class CredGuardViewModel(
 
     fun onAppResumed() {
         refreshNotificationPermission()
+        val context = localizedContext()
+        val locales = context.resources.configuration.locales
+        if (labelLocales != locales) {
+            // The activity has been recreated in the new language, but its ViewModel survived.
+            labelLocales = locales
+            AppInfoResolver.clearLabelCache()
+            val current = _uiState.value
+            _uiState.update { it.copy(installedApps = emptyList(), resolvedApps = emptyMap()) }
+            viewModelScope.launch {
+                val labels = runCatching {
+                    AppInfoResolver.resolveAll(context, current.resolvedApps.keys, current.rootPackageHints)
+                }.getOrNull() ?: return@launch
+                if (labelLocales == locales) _uiState.update { it.copy(resolvedApps = labels + it.resolvedApps) }
+            }
+        }
         val s = _uiState.value
-        if (hasCompletedInitialLoad && s.rootGranted == true && s.appPrefs.autoRefreshOnResume && s.busyMessage == null) {
+        if (hasCompletedInitialLoad && s.rootGranted == true && s.appPrefs.autoRefreshOnResume &&
+            s.busyMessage == null && !s.loading && !s.refreshingLogs
+        ) {
             refreshLogsOnly()
         }
     }
@@ -288,29 +396,12 @@ class CredGuardViewModel(
 
     /** Switch to the Logs tab, clear filters that could hide the target, and focus [key]. */
     fun focusEvent(key: String) {
-        _uiState.update {
-            it.copy(
-                selectedTab = MainTab.LOGS,
-                logSource = LogSourceTab.EVENTS,
-                eventFilter = EventFilter.ALL,
-                hideSuppressed = false,
-                searchQuery = "",
-                focusEventKey = key,
-                showSettings = false,
-                showProjectAbout = false,
-            )
-        }
+        _uiState.update { it.openEventList(key) }
     }
 
     fun openFromNotification(eventId: String?) {
-        if (eventId.isNullOrBlank()) {
-            _uiState.update {
-                it.copy(selectedTab = MainTab.LOGS, showSettings = false, showProjectAbout = false)
-            }
-        } else {
-            focusEvent(eventId)
-        }
-        refreshLogsOnly()
+        _uiState.update { it.openEventList(eventId) }
+        if (_uiState.value.rootGranted == false) refreshAll() else refreshLogsOnly()
     }
 
     fun onFocusEventHandled(found: Boolean) {
@@ -325,8 +416,12 @@ class CredGuardViewModel(
     private fun updateAppPrefs(transform: (AppUiPreferences) -> AppUiPreferences): AppUiPreferences {
         val next = transform(_uiState.value.appPrefs)
         AppPreferences.save(getApplication(), next)
-        _uiState.update { it.copy(appPrefs = next) }
+        _uiState.update { it.withPreferences(next) }
         return next
+    }
+
+    fun setAppearance(value: ThemeTraits) {
+        updateAppPrefs { it.copy(appearance = value) }
     }
 
     fun updateEventBufferSize(size: Int) {
@@ -345,7 +440,7 @@ class CredGuardViewModel(
 
     fun updateDefaultHideSuppressed(enabled: Boolean) {
         updateAppPrefs { it.copy(defaultHideSuppressed = enabled) }
-        _uiState.update { it.copy(hideSuppressed = enabled) }
+        setHideSuppressed(enabled)
     }
 
     fun updateReconcileHistoricalAllowlist(enabled: Boolean) {
@@ -371,6 +466,8 @@ class CredGuardViewModel(
                 selectedTab = MainTab.LOGS,
                 logSource = LogSourceTab.EVENTS,
                 eventFilter = filter,
+                searchQuery = "",
+                focusEventKey = null,
                 hideSuppressed = if (filter == EventFilter.SUPPRESSED) false else it.hideSuppressed,
             )
         }
@@ -378,7 +475,7 @@ class CredGuardViewModel(
     }
 
     fun selectLogSource(source: LogSourceTab) {
-        _uiState.update { it.copy(logSource = source) }
+        _uiState.update { it.copy(logSource = source, focusEventKey = null) }
     }
 
     fun setEventFilter(filter: EventFilter) {
@@ -386,6 +483,7 @@ class CredGuardViewModel(
         _uiState.update {
             it.copy(
                 eventFilter = filter,
+                focusEventKey = null,
                 hideSuppressed = if (filter == EventFilter.SUPPRESSED) false else it.hideSuppressed,
             )
         }
@@ -395,26 +493,28 @@ class CredGuardViewModel(
         _uiState.update {
             it.copy(
                 hideSuppressed = hide,
+                focusEventKey = null,
                 eventFilter = if (hide && it.eventFilter == EventFilter.SUPPRESSED) EventFilter.ALL else it.eventFilter,
             )
         }
     }
 
     fun setSearchQuery(query: String) {
-        _uiState.update { it.copy(searchQuery = query) }
+        _uiState.update { it.copy(searchQuery = query, focusEventKey = null) }
     }
 
     fun clearLogFilters() {
-        _uiState.update { it.copy(eventFilter = EventFilter.ALL, hideSuppressed = false, searchQuery = "") }
+        _uiState.update { it.copy(eventFilter = EventFilter.ALL, hideSuppressed = false, searchQuery = "", focusEventKey = null) }
     }
 
     /** "查看全部" from the By-App timeline: jump to the flat list filtered to that app. */
-    fun showAllEventsForApp(uid: Int, packageName: String?) {
+    fun showAllEventsForApp(uid: Int) {
         _uiState.update {
             it.copy(
                 logSource = LogSourceTab.EVENTS,
                 eventFilter = EventFilter.ALL,
-                searchQuery = packageName ?: "\"old_uid\": $uid",
+                searchQuery = appLogQuery(uid),
+                focusEventKey = null,
             )
         }
     }
@@ -427,18 +527,21 @@ class CredGuardViewModel(
     fun loadInstalledAppsIfNeeded() {
         if (_uiState.value.installedApps.isNotEmpty() || _uiState.value.loadingInstalledApps) return
         viewModelScope.launch {
+            val locales = labelLocales
             _uiState.update { it.copy(loadingInstalledApps = true) }
             val hints = _uiState.value.rootPackageHints.ifEmpty {
                 runCatching { CredGuardRepository.fetchRootPackagesMap() }.getOrDefault(emptyMap())
             }
             val apps = runCatching { AppInfoResolver.listInstalledApps(localizedContext(), hints) }
                 .getOrDefault(emptyList())
-            _uiState.update { it.copy(installedApps = apps, loadingInstalledApps = false) }
+            _uiState.update {
+                it.copy(installedApps = if (locales == labelLocales) apps else emptyList(), loadingInstalledApps = false)
+            }
         }
     }
 
     // ---------------------------------------------------------------------------------------
-    // History reconciliation (unchanged logic)
+    // History reconciliation
     // ---------------------------------------------------------------------------------------
 
     private fun reconcileHistoricalEvents(
@@ -448,15 +551,9 @@ class CredGuardViewModel(
         enabled: Boolean,
     ): List<EventRecord> {
         if (!enabled) return rawEvents
-        val trustedMap = buildMap<Int, String> {
-            for (entry in autoAllowed) {
-                put(entry.appId % 100_000, entry.source)
-            }
-            for (uid in cfg.allowedEscalationUids) {
-                putIfAbsent(uid % 100_000, "manual_whitelist")
-            }
-        }
-        if (trustedMap.isEmpty()) return rawEvents
+        val trustedMap = autoAllowed.associate { it.appId % ANDROID_USER_OFFSET to it.source }
+        val manualUids = cfg.allowedEscalationUids.toSet()
+        if (trustedMap.isEmpty() && manualUids.isEmpty()) return rawEvents
         return rawEvents.map { ev ->
             if (ev.suppressed) return@map ev
             if (isLegacyProtectedDaemonRestore(ev)) {
@@ -467,7 +564,8 @@ class CredGuardViewModel(
                 )
             }
             val oldUid = ev.oldUid ?: return@map ev
-            val src = trustedMap[oldUid % 100_000] ?: return@map ev
+            val src = trustedMap[oldUid % ANDROID_USER_OFFSET]
+                ?: if (manualUids.allowsEscalationUid(oldUid)) "manual_whitelist" else return@map ev
             when {
                 ev.isEscalation -> ev.copy(severity = "info", suppressed = true, allowSource = src)
                 src in setOf("self_app", "root_manager", "dynamic_manager") && ev.severity != "critical" ->
@@ -514,9 +612,11 @@ class CredGuardViewModel(
     // ---------------------------------------------------------------------------------------
 
     fun refreshAll(preserveDraftIfDirty: Boolean = true) {
-        viewModelScope.launch {
+        if (_uiState.value.busyMessage != null || refreshJob?.isActive == true) return
+        logRefresh?.cancel()
+        refreshJob = viewModelScope.launch {
             val firstCheck = _uiState.value.rootGranted != true
-            _uiState.update { it.copy(loading = true) }
+            _uiState.update { it.copy(loading = true, refreshingLogs = false) }
             refreshNotificationPermission()
 
             // Only surface the "waiting for root grant" banner if the probe is actually slow,
@@ -539,18 +639,7 @@ class CredGuardViewModel(
                 _uiState.update {
                     it.copy(rootGranted = false, rootCheck = rootResult, rootChecking = false, loading = false)
                 }
-                showSnackbar(
-                    str(
-                        when (rootResult) {
-                            RootCheck.TIMEOUT -> R.string.rd_root_timeout_body
-                            RootCheck.UNAVAILABLE -> R.string.rd_root_unavailable_body
-                            else -> R.string.msg_no_root
-                        },
-                    ),
-                    str(R.string.rd_action_retry),
-                    { refreshAll() },
-                    isError = true,
-                )
+                // The overview and the dependent tabs already provide an inline retry.
                 return@launch
             }
             _uiState.update { it.copy(rootGranted = true, rootCheck = RootCheck.GRANTED, rootChecking = false) }
@@ -559,10 +648,11 @@ class CredGuardViewModel(
                 val prefs = _uiState.value.appPrefs
                 val rawStatus = CredGuardRepository.fetchStatus()
                 val cfg = if (rawStatus.moduleInstalled) {
-                    runCatching { CredGuardRepository.fetchConfig() }.getOrDefault(CredGuardConfig())
-                } else {
-                    CredGuardConfig()
-                }
+                    runCatching { CredGuardRepository.fetchConfig() }.getOrNull()
+                } else null
+                // A failed config dump must not turn defaults into an editable, writable policy.
+                // Keep status, logs and diagnostics available independently.
+                val config = cfg ?: _uiState.value.savedConfig
                 val autoAllowed = if (rawStatus.moduleInstalled) {
                     runCatching { CredGuardRepository.fetchAutoAllowedEntries() }.getOrDefault(emptyList())
                 } else {
@@ -571,26 +661,31 @@ class CredGuardViewModel(
                 val rootHints = buildMap {
                     putAll(runCatching { CredGuardRepository.fetchRootPackagesMap() }.getOrDefault(emptyMap()))
                     for (entry in autoAllowed) {
-                        if (entry.packageName.isNotBlank()) put(entry.appId % 100_000, entry.packageName)
+                        if (entry.packageName.isNotBlank()) put(entry.appId % ANDROID_USER_OFFSET, entry.packageName)
                     }
                 }
                 val rawEvents = CredGuardRepository.fetchEvents(limit = prefs.eventBufferSize)
-                val events = reconcileHistoricalEvents(rawEvents, autoAllowed, cfg, prefs.reconcileHistoricalAllowlist)
-                val status = effectiveStatus(rawStatus, rawEvents, events, prefs.reconcileHistoricalAllowlist)
+                val events = reconcileHistoricalEvents(rawEvents, autoAllowed, config, cfg != null && prefs.reconcileHistoricalAllowlist)
+                val status = effectiveStatus(rawStatus, rawEvents, events, cfg != null && prefs.reconcileHistoricalAllowlist)
                 val allUids = buildSet {
                     events.mapNotNullTo(this) { it.oldUid }
-                    addAll(cfg.allowedEscalationUids)
+                    addAll(config.allowedEscalationUids)
                     autoAllowed.mapTo(this) { it.appId }
                 }
                 val apps = AppInfoResolver.resolveAll(localizedContext(), allUids, rootHints)
                 val daemonLog = CredGuardRepository.fetchDaemonLog(lines = prefs.daemonLogLines)
-                RefreshBundle(status, cfg, autoAllowed, rootHints, events, apps, daemonLog)
+                RefreshBundle(status, config, cfg != null, autoAllowed, rootHints, events, apps, daemonLog)
             }.onSuccess { bundle ->
                 hasCompletedInitialLoad = true
                 _uiState.update { prev ->
-                    val nextDraft = if (preserveDraftIfDirty && prev.isDirty) prev.draftConfig else bundle.cfg
+                    val nextDraft = if (preserveDraftIfDirty && (prev.isDirty || pendingRestoreNotice)) {
+                        prev.draftConfig
+                    } else bundle.cfg
                     prev.copy(
                         loading = false,
+                        statusReadFailed = false,
+                        logsReadFailed = false,
+                        configLoaded = bundle.configLoaded,
                         status = bundle.status,
                         savedConfig = bundle.cfg,
                         draftConfig = nextDraft,
@@ -601,19 +696,27 @@ class CredGuardViewModel(
                         daemonLog = bundle.daemonLog,
                     )
                 }
-                if (pendingRestoreNotice) {
+                if (pendingRestoreNotice && bundle.configLoaded) {
                     pendingRestoreNotice = false
                     if (_uiState.value.isDirty) {
+                        val restoredInput = _uiState.value.invalidNumbers
+                        val session = editSession
                         showSnackbar(
                             str(R.string.rd_msg_draft_restored, _uiState.value.dirtyCount),
                             str(R.string.action_discard),
-                            { discardDraft() },
+                            {
+                                val current = _uiState.value
+                                if (session == editSession && current.draftConfig == restoredDraft &&
+                                    current.invalidNumbers == restoredInput
+                                ) discardDraft() else showSnackbar(str(R.string.edit_undo_expired))
+                            },
                         )
                     }
                 }
+                refreshPendingLogs()
             }.onFailure { err ->
                 hasCompletedInitialLoad = true
-                _uiState.update { it.copy(loading = false) }
+                _uiState.update { it.copy(loading = false, statusReadFailed = true, logsReadFailed = true) }
                 showSnackbar(
                     str(R.string.msg_refresh_failed, humanizeError(err)),
                     str(R.string.rd_action_retry),
@@ -625,10 +728,24 @@ class CredGuardViewModel(
     }
 
     fun refreshLogsOnly() {
+        val current = _uiState.value
+        if (current.loading || current.busyMessage != null) {
+            // A cold launch already includes the logs. Later changes to filters, preferences
+            // or a notification during a write should read the result of that write.
+            pendingLogRefresh = hasCompletedInitialLoad
+            if (current.busyMessage != null && current.focusEventKey != null) {
+                // Don't report "event not found" before the deferred read has even started.
+                _uiState.update { it.copy(refreshingLogs = true) }
+            }
+            return
+        }
+        if (current.rootGranted != true) return
+        if (current.statusReadFailed || (current.status.moduleInstalled && !current.configLoaded)) return refreshAll()
+        logRefresh?.cancel()
         // Flip the flag synchronously so observers (e.g. event focus) never see a stale
         // "not refreshing" frame between the request and the coroutine start.
         _uiState.update { it.copy(refreshingLogs = true) }
-        viewModelScope.launch {
+        logRefresh = viewModelScope.launch {
             runCatching {
                 val state = _uiState.value
                 val prefs = state.appPrefs
@@ -643,7 +760,11 @@ class CredGuardViewModel(
                 val status = effectiveStatus(rawStatus, rawEvents, events, prefs.reconcileHistoricalAllowlist)
                 val apps = AppInfoResolver.resolveAll(
                     localizedContext(),
-                    events.mapNotNull { it.oldUid },
+                    buildSet {
+                        events.mapNotNullTo(this) { it.oldUid }
+                        addAll(state.savedConfig.allowedEscalationUids)
+                        state.autoAllowedEntries.mapTo(this) { it.appId }
+                    },
                     state.rootPackageHints,
                 )
                 val daemonLog = CredGuardRepository.fetchDaemonLog(lines = prefs.daemonLogLines)
@@ -653,6 +774,7 @@ class CredGuardViewModel(
                 _uiState.update { prev ->
                     prev.copy(
                         refreshingLogs = false,
+                        logsReadFailed = false,
                         status = status,
                         events = events,
                         resolvedApps = prev.resolvedApps + apps,
@@ -660,7 +782,8 @@ class CredGuardViewModel(
                     )
                 }
             }.onFailure { err ->
-                _uiState.update { it.copy(refreshingLogs = false) }
+                if (err is CancellationException) throw err
+                _uiState.update { it.copy(refreshingLogs = false, logsReadFailed = true) }
                 showSnackbar(
                     str(R.string.msg_logs_refresh_failed, humanizeError(err)),
                     str(R.string.rd_action_retry),
@@ -676,7 +799,14 @@ class CredGuardViewModel(
     // ---------------------------------------------------------------------------------------
 
     fun updateDraft(transform: (CredGuardConfig) -> CredGuardConfig) {
-        _uiState.update { state -> state.copy(draftConfig = transform(state.draftConfig)) }
+        _uiState.update { state -> state.withDraft(transform(state.draftConfig)) }
+    }
+
+    fun setInvalidNumber(@StringRes field: Int, text: String?) {
+        _uiState.update { state ->
+            val invalid = if (text == null) state.invalidNumbers - field else state.invalidNumbers + (field to text)
+            state.copy(invalidNumbers = invalid)
+        }
     }
 
     /**
@@ -689,76 +819,103 @@ class CredGuardViewModel(
         revert: (CredGuardConfig) -> CredGuardConfig,
     ) {
         updateDraft(apply)
-        showSnackbar(message, str(R.string.action_undo), { updateDraft(revert) })
+        val session = editSession
+        showSnackbar(message, str(R.string.action_undo), {
+            if (session == editSession) updateDraft(revert) else showSnackbar(str(R.string.edit_undo_expired))
+        })
     }
 
     fun applyPreset(preset: PresetId) {
-        val before = _uiState.value.draftConfig
-        val after = applyPreset(before, preset)
-        if (after == before) return
-        val changed = after.changedKeyCount(before)
-        _uiState.update { it.copy(draftConfig = after) }
+        val snapshot = _uiState.value
+        val before = snapshot.draftConfig
+        val applied = snapshot.withPreset(preset)
+        val after = applied.draftConfig
+        if (after == before && !snapshot.hasInvalidPresetInput) return
+        // A repaired editor whose underlying number stayed the same is also a visible change.
+        val repaired = snapshot.withDraft(after).invalidNumbers.size - applied.invalidNumbers.size
+        val changed = after.changedKeyCount(before) + repaired
+        val session = editSession
+        _uiState.value = applied
         val label = GRANULARITY_PRESETS.firstOrNull { it.id == preset }?.let { str(it.labelRes) } ?: preset.name
         showSnackbar(
             str(R.string.rd_msg_preset_applied, label, changed),
             str(R.string.action_undo),
-            { _uiState.update { it.copy(draftConfig = before) } },
+            {
+                val current = _uiState.value
+                if (session == editSession && current.draftConfig == after && current.savedConfig == snapshot.savedConfig &&
+                    current.invalidNumbers == applied.invalidNumbers
+                ) {
+                    _uiState.update { it.copy(draftConfig = before, invalidNumbers = snapshot.invalidNumbers) }
+                } else {
+                    showSnackbar(str(R.string.edit_undo_expired))
+                }
+            },
         )
     }
 
     fun discardDraft() {
-        _uiState.update { it.copy(draftConfig = it.savedConfig) }
+        pendingRestoreNotice = false
+        editSession++
+        _uiState.update { it.copy(draftConfig = it.savedConfig, invalidNumbers = emptyMap()) }
         showSnackbar(str(R.string.msg_draft_discarded))
     }
 
-    fun saveDraft() {
+    /**
+     * Commit the read-back configuration before any secondary reads. Log or icon refresh failures
+     * must not mark a successful write as failed or offer to run the write and restart again.
+     */
+    private suspend fun writeConfig(
+        requested: CredGuardConfig,
+        onSaved: (CredGuardUiState, CredGuardConfig) -> CredGuardUiState,
+    ): Boolean {
+        val appliedToRunningDaemon: Boolean
+        val saved = try {
+            appliedToRunningDaemon = CredGuardRepository.saveConfigAndReload(requested)
+            CredGuardRepository.fetchConfig()
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: Exception) {
+            if (err is CredGuardRepository.ModuleUpgradeRequired) throw err
+            // Writing config.toml can succeed even if restarting or reading back then fails.
+            // Keep the draft but do not offer further writes based on a stale snapshot.
+            _uiState.update { it.copy(configLoaded = false) }
+            pendingLogRefresh = true
+            throw err
+        }
+        editSession++
+        _uiState.update { onSaved(it, saved) }
+        if (_uiState.value.exitAfterSave) return appliedToRunningDaemon
+        pendingLogRefresh = true
+        val auto = runCatching { CredGuardRepository.fetchAutoAllowedEntries() }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrNull()
+        if (auto != null) _uiState.update { it.copy(autoAllowedEntries = auto) }
+        return appliedToRunningDaemon
+    }
+
+    fun saveDraft(exitOnSuccess: Boolean = false) {
         val state = _uiState.value
+        if (!state.configReady || state.invalidNumbers.isNotEmpty() || !state.isDirty) return
         val issue = state.validationIssues.firstOrNull()
         if (issue != null) {
             showSnackbar(str(issue.messageRes, *issue.args.toTypedArray()), isError = true)
             return
         }
         val draft = state.draftConfig
-        runBusy(str(R.string.msg_saving_config), retry = { saveDraft() }) {
-            val prefs = _uiState.value.appPrefs
-            CredGuardRepository.saveConfigAndReload(draft)
-            val saved = CredGuardRepository.fetchConfig()
-            val rawStatus = CredGuardRepository.fetchStatus()
-            val autoAllowed = runCatching { CredGuardRepository.fetchAutoAllowedEntries() }.getOrDefault(emptyList())
-            val rawEvents = CredGuardRepository.fetchEvents(limit = prefs.eventBufferSize)
-            val events = reconcileHistoricalEvents(rawEvents, autoAllowed, saved, prefs.reconcileHistoricalAllowlist)
-            val status = effectiveStatus(rawStatus, rawEvents, events, prefs.reconcileHistoricalAllowlist)
-            val daemonLog = CredGuardRepository.fetchDaemonLog(lines = prefs.daemonLogLines)
-            val apps = AppInfoResolver.resolveAll(
-                localizedContext(),
-                saved.allowedEscalationUids + autoAllowed.map { it.appId },
-                _uiState.value.rootPackageHints,
-            )
-            _uiState.update { prev ->
-                prev.copy(
-                    savedConfig = saved,
-                    draftConfig = saved,
-                    status = status,
-                    autoAllowedEntries = autoAllowed,
-                    events = events,
-                    resolvedApps = prev.resolvedApps + apps,
-                    daemonLog = daemonLog,
-                )
-            }
-            showSnackbar(str(R.string.msg_config_saved))
+        runBusy(str(R.string.msg_saving_config)) {
+            val running = writeConfig(draft) { current, saved -> current.withSavedDraft(draft, saved, exitOnSuccess) }
+            showSnackbar(str(if (running) R.string.msg_config_saved else R.string.cg_saved_stopped))
         }
     }
 
     fun syncLanguageToConfig(daemonLang: String) {
         val prev = _uiState.value
-        if (prev.rootGranted != true || !prev.status.moduleInstalled) return
+        if (!prev.configReady || prev.busyMessage != null || prev.loading) return
         if (prev.savedConfig.language == daemonLang) return
-        viewModelScope.launch {
+        runBusy(str(R.string.msg_saving_config)) {
             runCatching {
                 val updated = prev.savedConfig.copy(language = daemonLang)
-                CredGuardRepository.saveConfigAndReload(updated)
-                val saved = CredGuardRepository.fetchConfig()
-                _uiState.update { s ->
+                writeConfig(updated) { s, saved ->
                     s.copy(
                         savedConfig = saved,
                         draftConfig = if (s.isDirty) s.draftConfig.copy(language = daemonLang) else saved,
@@ -767,6 +924,7 @@ class CredGuardViewModel(
             }.onSuccess {
                 showSnackbar(str(R.string.rd_msg_language_synced))
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 showSnackbar(str(R.string.rd_msg_language_sync_failed, humanizeError(err)), isError = true)
             }
         }
@@ -786,9 +944,8 @@ class CredGuardViewModel(
 
     fun requestClearEvents() {
         val s = _uiState.value
-        val total = maxOf(s.status.totalEvents, s.events.size)
-        val critical = maxOf(s.status.criticalEvents, s.events.count { it.severity == "critical" && !it.suppressed })
-        _uiState.update { it.copy(confirm = ConfirmRequest.ClearEvents(total, critical)) }
+        val critical = s.events.count { it.severity == "critical" && !it.suppressed }
+        _uiState.update { it.copy(confirm = ConfirmRequest.ClearEvents(s.status.totalEvents, s.events.size, critical)) }
     }
 
     fun requestResetBaseline() {
@@ -800,13 +957,13 @@ class CredGuardViewModel(
     }
 
     fun requestPruneHistory() {
-        val estimated = _uiState.value.events.count { it.suppressed }
-        _uiState.update { it.copy(confirm = ConfirmRequest.PruneHistory(estimated)) }
+        _uiState.update { it.copy(confirm = ConfirmRequest.PruneHistory) }
     }
 
     fun requestAllowUid(uid: Int) {
         val s = _uiState.value
-        if (uid in s.savedConfig.allowedEscalationUids) {
+        if (!s.configReady) return
+        if (s.savedConfig.allowedEscalationUids.allowsEscalationUid(uid)) {
             showSnackbar(str(R.string.msg_uid_already_allowed, uid))
             return
         }
@@ -827,8 +984,8 @@ class CredGuardViewModel(
     /** @return true when the back press was consumed by a "leave with unsaved changes" prompt. */
     fun requestLeaveIfDirty(): Boolean {
         val s = _uiState.value
-        if (!s.isDirty) return false
-        _uiState.update { it.copy(confirm = ConfirmRequest.LeaveUnsaved(s.dirtyCount)) }
+        if (!s.hasEdits) return false
+        _uiState.update { it.copy(confirm = ConfirmRequest.LeaveUnsaved(s.dirtyCount, s.saveAction)) }
         return true
     }
 
@@ -839,56 +996,34 @@ class CredGuardViewModel(
             ConfirmRequest.StopDaemon -> stopDaemon()
             is ConfirmRequest.ClearEvents -> clearEvents()
             is ConfirmRequest.ResetBaseline -> resetBaseline()
-            is ConfirmRequest.PruneHistory -> pruneAllowlistedHistory()
+            ConfirmRequest.PruneHistory -> pruneAllowlistedHistory()
             is ConfirmRequest.AllowUid -> allowUidImmediately(request.uid)
-            is ConfirmRequest.LeaveUnsaved -> saveDraft()
+            is ConfirmRequest.LeaveUnsaved -> saveDraft(exitOnSuccess = true)
         }
     }
 
     private fun pruneAllowlistedHistory() {
         val state = _uiState.value
-        val allowedAppIds = buildSet {
-            state.autoAllowedEntries.mapTo(this) { it.appId % 100_000 }
-            state.savedConfig.allowedEscalationUids.mapTo(this) { it % 100_000 }
+        val allowedUids = buildSet {
+            state.autoAllowedEntries.mapTo(this) { it.appId % ANDROID_USER_OFFSET }
+            addAll(state.savedConfig.allowedEscalationUids)
         }
-        runBusy(str(R.string.msg_pruning_history), retry = { pruneAllowlistedHistory() }) {
-            val pruned = CredGuardRepository.pruneAllowlistedHistory(allowedAppIds)
-            val prefs = _uiState.value.appPrefs
-            val rawStatus = CredGuardRepository.fetchStatus()
-            val rawEvents = CredGuardRepository.fetchEvents(limit = prefs.eventBufferSize)
-            val events = reconcileHistoricalEvents(
-                rawEvents,
-                state.autoAllowedEntries,
-                state.savedConfig,
-                prefs.reconcileHistoricalAllowlist,
-            )
-            val status = effectiveStatus(rawStatus, rawEvents, events, prefs.reconcileHistoricalAllowlist)
-            _uiState.update { prev -> prev.copy(status = status, events = events) }
+        runBusy(str(R.string.msg_pruning_history), retry = { requestPruneHistory() }) {
+            val pruned = CredGuardRepository.pruneAllowlistedHistory(allowedUids)
+            pendingLogRefresh = true
             showSnackbar(str(R.string.msg_history_pruned, pruned))
         }
     }
 
     private fun allowUidImmediately(uid: Int) {
         val state = _uiState.value
+        if (!state.configReady) return
         val label = state.resolvedApps[uid]?.label ?: "UID $uid"
-        runBusy(str(R.string.msg_allowing_uid, uid), retry = { allowUidImmediately(uid) }) {
+        runBusy(str(R.string.msg_allowing_uid, uid), retry = { requestAllowUid(uid) }) {
             val nextSaved = state.savedConfig.copy(
                 allowedEscalationUids = (state.savedConfig.allowedEscalationUids + uid).distinct(),
             )
-            val prefs = _uiState.value.appPrefs
-            CredGuardRepository.saveConfigAndReload(nextSaved)
-            val saved = CredGuardRepository.fetchConfig()
-            val rawStatus = CredGuardRepository.fetchStatus()
-            val rawEvents = CredGuardRepository.fetchEvents(limit = prefs.eventBufferSize)
-            val events = reconcileHistoricalEvents(
-                rawEvents,
-                state.autoAllowedEntries,
-                saved,
-                prefs.reconcileHistoricalAllowlist,
-            )
-            val status = effectiveStatus(rawStatus, rawEvents, events, prefs.reconcileHistoricalAllowlist)
-            val daemonLog = CredGuardRepository.fetchDaemonLog(lines = prefs.daemonLogLines)
-            _uiState.update { prev ->
+            writeConfig(nextSaved) { prev, saved ->
                 prev.copy(
                     savedConfig = saved,
                     draftConfig = if (prev.isDirty) {
@@ -898,47 +1033,36 @@ class CredGuardViewModel(
                     } else {
                         saved
                     },
-                    status = status,
-                    events = events,
-                    daemonLog = daemonLog,
                 )
             }
+            val session = editSession
+            val alreadyInDraft = uid in state.draftConfig.allowedEscalationUids
             showSnackbar(
                 str(R.string.msg_uid_allowed_now, label, uid),
                 str(R.string.action_undo),
-                { revertAllowedUid(uid) },
+                { revertAllowedUid(uid, session, alreadyInDraft) },
             )
         }
     }
 
-    private fun revertAllowedUid(uid: Int) {
-        runBusy(str(R.string.msg_saving_config), retry = { revertAllowedUid(uid) }) {
-            val state = _uiState.value
-            val prefs = state.appPrefs
+    private fun revertAllowedUid(uid: Int, session: Long, alreadyInDraft: Boolean) {
+        val state = _uiState.value
+        if (!state.configReady || session != editSession || uid !in state.savedConfig.allowedEscalationUids) {
+            showSnackbar(str(R.string.edit_undo_expired))
+            return
+        }
+        runBusy(str(R.string.msg_saving_config)) {
             val nextSaved = state.savedConfig.copy(
                 allowedEscalationUids = state.savedConfig.allowedEscalationUids - uid,
             )
-            CredGuardRepository.saveConfigAndReload(nextSaved)
-            val saved = CredGuardRepository.fetchConfig()
-            val rawStatus = CredGuardRepository.fetchStatus()
-            val rawEvents = CredGuardRepository.fetchEvents(limit = prefs.eventBufferSize)
-            val events = reconcileHistoricalEvents(
-                rawEvents,
-                state.autoAllowedEntries,
-                saved,
-                prefs.reconcileHistoricalAllowlist,
-            )
-            val status = effectiveStatus(rawStatus, rawEvents, events, prefs.reconcileHistoricalAllowlist)
-            _uiState.update { prev ->
+            writeConfig(nextSaved) { prev, saved ->
                 prev.copy(
                     savedConfig = saved,
-                    draftConfig = if (prev.isDirty) {
-                        prev.draftConfig.copy(allowedEscalationUids = prev.draftConfig.allowedEscalationUids - uid)
-                    } else {
-                        saved
+                    draftConfig = when {
+                        alreadyInDraft -> prev.draftConfig
+                        !prev.isDirty -> saved
+                        else -> prev.draftConfig.copy(allowedEscalationUids = prev.draftConfig.allowedEscalationUids - uid)
                     },
-                    status = status,
-                    events = events,
                 )
             }
             showSnackbar(str(R.string.msg_uid_allow_reverted, uid))
@@ -963,7 +1087,7 @@ class CredGuardViewModel(
     }
 
     private fun stopDaemon() {
-        runBusy(str(R.string.msg_stopping_daemon), retry = { stopDaemon() }) {
+        runBusy(str(R.string.msg_stopping_daemon), retry = { requestStopDaemon() }) {
             CredGuardRepository.stopDaemon()
             val status = CredGuardRepository.fetchStatus()
             val daemonLog = CredGuardRepository.fetchDaemonLog(lines = _uiState.value.appPrefs.daemonLogLines)
@@ -977,7 +1101,7 @@ class CredGuardViewModel(
      * is asked whether to save first or to test with the currently saved configuration.
      */
     fun requestTestNotification() {
-        if (_uiState.value.isDirty) {
+        if (_uiState.value.hasEdits) {
             _uiState.update { it.copy(showTestNotifyChoice = true) }
         } else {
             sendTestNotification(saveFirst = false)
@@ -991,6 +1115,7 @@ class CredGuardViewModel(
     fun sendTestNotification(saveFirst: Boolean) {
         val state = _uiState.value
         _uiState.update { it.copy(showTestNotifyChoice = false) }
+        if (saveFirst && (!state.configReady || state.invalidNumbers.isNotEmpty())) return
         if (saveFirst && state.isDirty) {
             val issue = state.validationIssues.firstOrNull()
             if (issue != null) {
@@ -998,12 +1123,9 @@ class CredGuardViewModel(
                 return
             }
         }
-        runBusy(str(R.string.msg_testing_notify), retry = { sendTestNotification(saveFirst) }) {
+        runBusy(str(R.string.msg_testing_notify), retry = { requestTestNotification() }) {
             if (saveFirst && state.isDirty) {
-                CredGuardRepository.saveConfigAndReload(state.draftConfig)
-                val saved = CredGuardRepository.fetchConfig()
-                val status = CredGuardRepository.fetchStatus()
-                _uiState.update { it.copy(savedConfig = saved, draftConfig = saved, status = status) }
+                writeConfig(state.draftConfig) { current, saved -> current.withSavedDraft(state.draftConfig, saved) }
             }
             val detail = CredGuardRepository.sendTestNotification()
             when {
@@ -1019,7 +1141,7 @@ class CredGuardViewModel(
     }
 
     private fun resetBaseline() {
-        runBusy(str(R.string.msg_rebuilding_baseline), retry = { resetBaseline() }) {
+        runBusy(str(R.string.msg_rebuilding_baseline), retry = { requestResetBaseline() }) {
             CredGuardRepository.resetBaseline()
             val status = CredGuardRepository.fetchStatus()
             val daemonLog = CredGuardRepository.fetchDaemonLog(lines = _uiState.value.appPrefs.daemonLogLines)
@@ -1053,10 +1175,10 @@ class CredGuardViewModel(
     }
 
     private fun clearEvents() {
-        runBusy(str(R.string.msg_clearing_events), retry = { clearEvents() }) {
+        runBusy(str(R.string.msg_clearing_events), retry = { requestClearEvents() }) {
             CredGuardRepository.clearEvents()
-            val status = CredGuardRepository.fetchStatus()
-            _uiState.update { it.copy(status = status, events = emptyList()) }
+            _uiState.update { it.copy(status = it.status.copy(totalEvents = 0, criticalEvents = 0), events = emptyList()) }
+            pendingLogRefresh = true
             showSnackbar(str(R.string.msg_events_cleared))
         }
     }
@@ -1065,23 +1187,66 @@ class CredGuardViewModel(
     // Export / clipboard
     // ---------------------------------------------------------------------------------------
 
-    fun filteredEventsForCurrentState(): List<EventRecord> {
-        val state = _uiState.value
-        val q = state.searchQuery.trim().lowercase(Locale.getDefault())
-        return state.events.filter { ev ->
-            if (state.hideSuppressed && ev.suppressed) return@filter false
-            when (state.eventFilter) {
-                EventFilter.ALL -> {}
-                EventFilter.CRITICAL -> if (ev.severity != "critical") return@filter false
-                EventFilter.INFO -> if (ev.severity != "info" || ev.suppressed) return@filter false
-                EventFilter.SUPPRESSED -> if (!ev.suppressed) return@filter false
-            }
-            if (q.isEmpty()) return@filter true
-            val app = ev.oldUid?.let { state.resolvedApps[it] ?: AppInfoResolver.getCachedInfo(it) }
-            ev.rawJson.lowercase(Locale.getDefault()).contains(q) ||
-                app?.label?.lowercase(Locale.getDefault())?.contains(q) == true ||
-                app?.packageName?.lowercase(Locale.getDefault())?.contains(q) == true
+    fun exportBackup(uri: Uri) = runBusy(str(R.string.cg_backup)) {
+        val snapshot = ConfigBackup(CredGuardRepository.savedToml(), _uiState.value.appPrefs.appearance)
+        withContext(Dispatchers.IO) {
+            val stream = requireNotNull(getApplication<Application>().contentResolver.openOutputStream(uri, "wt"))
+            stream.use { snapshot.write(it) }
         }
+        showSnackbar(str(R.string.cg_backup_ok))
+    }
+
+    fun importBackup(uri: Uri, merge: Boolean) = runBusy(str(R.string.cg_backup)) {
+        val validated = runCatching {
+            withContext(Dispatchers.IO) {
+                val stream = requireNotNull(getApplication<Application>().contentResolver.openInputStream(uri))
+                val backup = stream.use { ConfigBackup.read(it) }
+                val config = CredGuardRepository.validateBackup(backup.toml)
+                require(config.validate().isEmpty())
+                config to backup.appearance
+            }
+        }.getOrElse { err ->
+            if (err is CancellationException) throw err
+            showSnackbar(str(R.string.cg_invalid_backup), isError = true)
+            return@runBusy
+        }
+        val (config, appearance) = validated
+        val before = _uiState.value
+        if (!before.configReady || (!merge && before.hasEdits)) {
+            showSnackbar(str(if (before.hasEdits) R.string.edit_undo_expired else R.string.edit_unavailable), isError = true)
+            return@runBusy
+        }
+        val session = ++editSession
+        if (merge) {
+            updateDraft { it.mergeAllowlists(config) }
+        } else {
+            setAppearance(appearance)
+            _uiState.update { it.copy(draftConfig = config, invalidNumbers = emptyMap()) }
+        }
+        val imported = _uiState.value
+        closeSettings()
+        selectTab(MainTab.SCOPE)
+        showSnackbar(str(R.string.cg_import_ok), str(R.string.action_undo), {
+            val current = _uiState.value
+            if (session == editSession && current.draftConfig == imported.draftConfig &&
+                current.savedConfig == imported.savedConfig && current.invalidNumbers == imported.invalidNumbers
+            ) {
+                editSession++
+                _uiState.update { it.copy(draftConfig = before.draftConfig, invalidNumbers = before.invalidNumbers) }
+                if (!merge && current.appPrefs.appearance == appearance) setAppearance(before.appPrefs.appearance)
+            } else {
+                showSnackbar(str(R.string.edit_undo_expired))
+            }
+        })
+    }
+
+    // The document picker may outlive the activity. Never put log contents in saved instance state.
+    private var pendingEvents: List<EventRecord>? = null
+    private val shareQueue = Channel<Pair<File, String>>(Channel.BUFFERED)
+    val shares = shareQueue.receiveAsFlow()
+
+    fun beginExport(format: ExportFormat, filtered: List<EventRecord>) {
+        pendingEvents = if (format == ExportFormat.FILTERED_JSONL) filtered.toList() else null
     }
 
     fun suggestedExportFileName(format: ExportFormat): String {
@@ -1092,32 +1257,44 @@ class CredGuardViewModel(
         }
     }
 
-    fun exportToUri(uri: Uri, format: ExportFormat) {
+    fun completeExport(uri: Uri?, format: ExportFormat) {
+        val events = pendingEvents
+        pendingEvents = null
+        if (uri == null) return
+        if (format == ExportFormat.FILTERED_JSONL && events.isNullOrEmpty()) {
+            showSnackbar(str(R.string.export_expired), isError = true)
+            setShowExportSheet(true)
+            return
+        }
+        exportToUri(uri, format, events.orEmpty())
+    }
+
+    private fun exportToUri(uri: Uri, format: ExportFormat, filtered: List<EventRecord>) {
         val state = _uiState.value
-        val filtered = filteredEventsForCurrentState()
         _uiState.update { it.copy(showExportSheet = false) }
-        runBusy(str(R.string.msg_exporting_logs), retry = { exportToUri(uri, format) }) {
+        runBusy(str(R.string.msg_exporting_logs), retry = { exportToUri(uri, format, filtered) }) {
             val ctx = localizedContext()
             val bytesWritten = withContext(Dispatchers.IO) {
                 when (format) {
                     ExportFormat.FULL_ZIP -> {
-                        val tmp = File(ctx.cacheDir, "exports/tmp_export.zip")
-                        val size = CredGuardRepository.buildDiagnosticZip(
-                            context = ctx,
-                            targetFile = tmp,
-                            status = state.status,
-                            config = state.savedConfig,
-                            autoAllowed = state.autoAllowedEntries,
-                        )
-                        ctx.contentResolver.openOutputStream(uri)?.use { os ->
-                            tmp.inputStream().use { it.copyTo(os) }
-                            os.flush()
-                        } ?: error("Unable to open destination URI")
-                        tmp.delete()
-                        size
+                        val tmp = File.createTempFile("diagnostics-", ".zip", ctx.cacheDir)
+                        try {
+                            CredGuardRepository.buildDiagnosticZip(
+                                context = ctx,
+                                targetFile = tmp,
+                                status = state.status,
+                                config = state.savedConfig,
+                                autoAllowed = state.autoAllowedEntries,
+                            )
+                            ctx.contentResolver.openOutputStream(uri, "wt")?.use { os ->
+                                tmp.inputStream().use { it.copyTo(os) }
+                            } ?: error("Unable to open destination URI")
+                        } finally {
+                            tmp.delete()
+                        }
                     }
                     ExportFormat.FILTERED_JSONL -> {
-                        ctx.contentResolver.openOutputStream(uri)?.use { os ->
+                        ctx.contentResolver.openOutputStream(uri, "wt")?.use { os ->
                             CredGuardRepository.writeFilteredEventsJsonl(filtered, os)
                         } ?: error("Unable to open destination URI")
                     }
@@ -1127,41 +1304,38 @@ class CredGuardViewModel(
         }
     }
 
-    fun prepareShareFile(format: ExportFormat, onReady: (File, String) -> Unit) {
+    fun prepareShareFile(format: ExportFormat, filtered: List<EventRecord>) {
         val state = _uiState.value
-        val filtered = filteredEventsForCurrentState()
         _uiState.update { it.copy(showExportSheet = false) }
-        runBusy(str(R.string.msg_exporting_logs), retry = { prepareShareFile(format, onReady) }) {
+        runBusy(str(R.string.msg_exporting_logs), retry = { prepareShareFile(format, filtered) }) {
             val ctx = localizedContext()
-            val fileName = suggestedExportFileName(format)
-            val exportDir = File(ctx.cacheDir, "exports").apply { mkdirs() }
-            exportDir.listFiles()?.forEach { old ->
-                if (System.currentTimeMillis() - old.lastModified() > 3_600_000L) {
-                    old.delete()
+            val prepared = withContext(Dispatchers.IO) {
+                val exportDir = File(ctx.cacheDir, "exports").apply { mkdirs() }
+                exportDir.listFiles()?.forEach { old ->
+                    if (System.currentTimeMillis() - old.lastModified() > 3_600_000L) old.delete()
                 }
-            }
-            val outFile = File(exportDir, fileName)
-            val mimeType = when (format) {
-                ExportFormat.FULL_ZIP -> {
-                    CredGuardRepository.buildDiagnosticZip(
-                        context = ctx,
-                        targetFile = outFile,
-                        status = state.status,
-                        config = state.savedConfig,
-                        autoAllowed = state.autoAllowedEntries,
-                    )
-                    "application/zip"
-                }
-                ExportFormat.FILTERED_JSONL -> {
-                    withContext(Dispatchers.IO) {
-                        outFile.outputStream().use { os ->
-                            CredGuardRepository.writeFilteredEventsJsonl(filtered, os)
+                // A previously granted URI should never point at a newer export.
+                val name = suggestedExportFileName(format)
+                val output = File.createTempFile(name.substringBeforeLast('.') + "-", "." + name.substringAfterLast('.'), exportDir)
+                try {
+                    when (format) {
+                        ExportFormat.FULL_ZIP -> {
+                            CredGuardRepository.buildDiagnosticZip(
+                                ctx, output, state.status, state.savedConfig, state.autoAllowedEntries,
+                            )
+                            output to "application/zip"
+                        }
+                        ExportFormat.FILTERED_JSONL -> {
+                            output.outputStream().use { CredGuardRepository.writeFilteredEventsJsonl(filtered, it) }
+                            output to "application/x-ndjson"
                         }
                     }
-                    "application/x-ndjson"
+                } catch (err: Exception) {
+                    output.delete()
+                    throw err
                 }
             }
-            onReady(outFile, mimeType)
+            shareQueue.send(prepared)
         }
     }
 
@@ -1169,8 +1343,8 @@ class CredGuardViewModel(
      * Copies [text] and marks the clip as sensitive (hidden from the Android 13+ clipboard
      * preview). Very large payloads are refused in favour of export to avoid binder overflow.
      */
-    fun copyToClipboard(label: String, text: String) {
-        if (text.length > MAX_CLIPBOARD_CHARS) {
+    fun copyToClipboard(label: String, text: String?, successMessage: String = str(R.string.msg_copied)) {
+        if (text == null || text.length > MAX_CLIPBOARD_CHARS) {
             showSnackbar(str(R.string.rd_msg_copy_too_large), str(R.string.action_export), { setShowExportSheet(true) })
             return
         }
@@ -1180,9 +1354,9 @@ class CredGuardViewModel(
                 putBoolean(EXTRA_IS_SENSITIVE, true)
             }
         }
-        runCatching { cm?.setPrimaryClip(clip) }
-            .onSuccess { showSnackbar(str(R.string.msg_copied)) }
-            .onFailure { showError(it, retry = null) }
+        runCatching { checkNotNull(cm) { str(R.string.msg_operation_failed) }.setPrimaryClip(clip) }
+            .onSuccess { showSnackbar(successMessage) }
+            .onFailure { showSnackbar(humanizeError(it), isError = true) }
     }
 
     private fun formatByteSize(bytes: Long): String = when {
@@ -1192,17 +1366,36 @@ class CredGuardViewModel(
     }
 
     private fun runBusy(message: String, retry: (() -> Unit)? = null, block: suspend () -> Unit) {
+        if (_uiState.value.busyMessage != null) return
+        pendingLogRefresh = pendingLogRefresh || logRefresh?.isActive == true
+        logRefresh?.cancel()
         viewModelScope.launch {
-            _uiState.update { it.copy(busyMessage = message) }
-            runCatching { block() }
-                .onFailure { err -> showError(err, retry) }
-            _uiState.update { it.copy(busyMessage = null) }
+            _uiState.update {
+                it.copy(busyMessage = message, refreshingLogs = pendingLogRefresh && it.focusEventKey != null)
+            }
+            try {
+                block()
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Exception) {
+                showError(err, retry)
+            } finally {
+                _uiState.update { it.copy(busyMessage = null) }
+            }
+            refreshPendingLogs()
         }
+    }
+
+    private fun refreshPendingLogs() {
+        if (!pendingLogRefresh) return
+        pendingLogRefresh = false
+        refreshLogsOnly()
     }
 
     private data class RefreshBundle(
         val status: DaemonStatus,
         val cfg: CredGuardConfig,
+        val configLoaded: Boolean,
         val autoAllowed: List<AutoAllowEntry>,
         val rootHints: Map<Int, String>,
         val events: List<EventRecord>,
@@ -1211,9 +1404,9 @@ class CredGuardViewModel(
     )
 
     private companion object {
+        const val KEY_INVALID = "invalid_numbers"
         const val KEY_DRAFT = "draft_config_json"
         const val KEY_TAB = "selected_tab"
-        const val MAX_CLIPBOARD_CHARS = 200_000
         const val EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
     }
 }

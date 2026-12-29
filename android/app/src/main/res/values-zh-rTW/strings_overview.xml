@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="overview_checking">正在讀取守護行程狀態…</string>
+    <string name="overview_failed">無法讀取執行狀態</string>
+    <string name="overview_failed_body">監控資料載入不完整，請重試以查看最新狀態。</string>
+    <string name="overview_running">守護行程執行中</string>
+    <string name="overview_no_probes">守護日誌中找不到探針掛載記錄。</string>
+    <string name="overview_probes">上次執行 · %1$d 個探針</string>
+    <string name="overview_empty">已載入的日誌中暫無未放行的高危警報。</string>
+    <string name="overview_diagnostics">診斷與維護</string>
+    <string name="overview_rebuild_note">將目前檔案設為信任基準並重新啟動守護行程。</string>
+    <string name="overview_wake">允許 %1$s 在背景喚醒</string>
+    <string name="overview_wake_action">允許喚醒</string>
+</resources>

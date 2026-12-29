@@ -48,7 +48,7 @@ pub struct KernelOffsets {
 impl KernelOffsets {
     /// Resolves kernel offsets via `/sys/kernel/btf/vmlinux` first, falling back to
     /// Zero-BTF runtime self-calibration via `kp_calib_commit_creds`.
-    pub fn resolve(bpf: &mut Ebpf) -> Option<Self> {
+    pub fn resolve(bpf: &mut Ebpf) -> (Option<Self>, &'static str) {
         match Self::from_btf_path(Path::new(VMLINUX_BTF_PATH)) {
             Ok(offsets) => {
                 info!(
@@ -66,7 +66,7 @@ impl KernelOffsets {
                     offsets.task_cred,
                     offsets.task_seccomp
                 );
-                return Some(offsets);
+                return (Some(offsets), "BTF");
             }
             Err(err) => {
                 info!(
@@ -81,13 +81,13 @@ impl KernelOffsets {
                     "Resolved kernel struct offsets via Zero-BTF runtime calibration: cred.uid=+{0}, task.real_cred=+{1}, task.cred=+{2}",
                     offsets.cred_uid, offsets.task_real_cred, offsets.task_cred
                 );
-                Some(offsets)
+                (Some(offsets), "Zero-BTF")
             }
             Err(err) => {
                 warn!(
                     "Zero-BTF runtime offset calibration failed ({err:#}); falling back to bpf_get_current_uid_gid()"
                 );
-                None
+                (None, "UID-only")
             }
         }
     }

@@ -1,8 +1,12 @@
 package com.credguard.app.util
 
+import androidx.core.content.edit
 import android.content.Context
+import com.credguard.app.ui.designsystem.ThemeTraits
+import org.json.JSONObject
 
 data class AppUiPreferences(
+    val appearance: ThemeTraits = ThemeTraits(),
     val eventBufferSize: Int = DEFAULT_EVENT_BUFFER_SIZE,
     val daemonLogLines: Int = DEFAULT_DAEMON_LOG_LINES,
     val defaultHideSuppressed: Boolean = false,
@@ -40,6 +44,9 @@ object AppPreferences {
         val daemonLines = prefs.getInt(KEY_DAEMON_LOG_LINES, AppUiPreferences.DEFAULT_DAEMON_LOG_LINES)
             .coerceIn(AppUiPreferences.MIN_DAEMON_LOG_LINES, AppUiPreferences.MAX_DAEMON_LOG_LINES)
         return AppUiPreferences(
+            appearance = runCatching {
+                ThemeTraits.decode(JSONObject(prefs.getString("appearance", null) ?: return@runCatching ThemeTraits()))
+            }.getOrDefault(ThemeTraits()),
             eventBufferSize = eventBuf,
             daemonLogLines = daemonLines,
             defaultHideSuppressed = prefs.getBoolean(KEY_DEFAULT_HIDE_SUPPRESSED, false),
@@ -55,13 +62,14 @@ object AppPreferences {
         val safeDaemon = prefsData.daemonLogLines
             .coerceIn(AppUiPreferences.MIN_DAEMON_LOG_LINES, AppUiPreferences.MAX_DAEMON_LOG_LINES)
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putInt(KEY_EVENT_BUFFER_SIZE, safeBuf)
-            .putInt(KEY_DAEMON_LOG_LINES, safeDaemon)
-            .putBoolean(KEY_DEFAULT_HIDE_SUPPRESSED, prefsData.defaultHideSuppressed)
-            .putBoolean(KEY_RECONCILE_HISTORICAL, prefsData.reconcileHistoricalAllowlist)
-            .putBoolean(KEY_SHOW_SPLASH, prefsData.showSplashAnimation)
-            .putBoolean(KEY_AUTO_REFRESH_RESUME, prefsData.autoRefreshOnResume)
-            .apply()
+            .edit {
+                putString("appearance", prefsData.appearance.json().toString())
+                putInt(KEY_EVENT_BUFFER_SIZE, safeBuf)
+                putInt(KEY_DAEMON_LOG_LINES, safeDaemon)
+                putBoolean(KEY_DEFAULT_HIDE_SUPPRESSED, prefsData.defaultHideSuppressed)
+                putBoolean(KEY_RECONCILE_HISTORICAL, prefsData.reconcileHistoricalAllowlist)
+                putBoolean(KEY_SHOW_SPLASH, prefsData.showSplashAnimation)
+                putBoolean(KEY_AUTO_REFRESH_RESUME, prefsData.autoRefreshOnResume)
+            }
     }
 }

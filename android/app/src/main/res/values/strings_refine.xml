@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="refine_uid_invalid">Check the UID range and target UID</string>
+    <string name="refine_pending_item">Tap + or Done to add this entry to the draft.</string>
+    <string name="refine_uid_scope">UIDs below 100000 match the same app ID across all users. Higher values match a single UID, including all apps sharing it.</string>
+    <string name="refine_allow_profile">Escalation alerts in loaded events for this UID · %1$d. Only apps sharing this exact UID will stop triggering escalation alerts. Other users are unaffected.</string>
+    <string name="refine_auto_preview">This list reflects the saved settings. Save your changes to update it.</string>
+</resources>

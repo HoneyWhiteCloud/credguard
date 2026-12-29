@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="overview_checking">正在读取守护进程状态…</string>
+    <string name="overview_failed">无法读取运行状态</string>
+    <string name="overview_failed_body">监控数据加载不完整，请重试以查看最新状态。</string>
+    <string name="overview_running">守护进程运行中</string>
+    <string name="overview_no_probes">守护日志中未找到探针挂载记录。</string>
+    <string name="overview_probes">上次运行 · %1$d 个探针</string>
+    <string name="overview_empty">已加载的日志中暂无未放行的高危告警。</string>
+    <string name="overview_diagnostics">诊断与维护</string>
+    <string name="overview_rebuild_note">将当前文件设为可信基线并重启守护进程。</string>
+    <string name="overview_wake">允许 %1$s 在后台唤醒</string>
+    <string name="overview_wake_action">允许唤醒</string>
+</resources>

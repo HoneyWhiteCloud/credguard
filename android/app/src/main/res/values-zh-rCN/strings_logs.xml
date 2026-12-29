@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="logs_uid_escalation">UID 提权</string>
+    <string name="logs_creds_escalation">进程凭据提权</string>
+    <string name="logs_uid_restoration">UID 已恢复</string>
+    <string name="logs_privileged_exec">异常特权执行</string>
+    <string name="logs_integrity_mismatch">文件完整性校验不符</string>
+    <string name="logs_events">事件</string>
+    <string name="logs_search">搜索日志</string>
+    <string name="logs_matches">已筛选 %1$d / %2$d 条</string>
+    <string name="logs_copy_daemon">复制守护日志</string>
+    <string name="logs_copy_events">复制筛选结果</string>
+    <string name="logs_clear_all">清空全部事件</string>
+    <string name="logs_stale">刷新失败，当前显示上次读取的日志。</string>
+    <string name="logs_all_events">全部事件</string>
+    <string name="logs_info_warn">常规与警告</string>
+    <string name="logs_loading">正在读取日志…</string>
+    <string name="logs_none">暂无事件记录。</string>
+    <string name="logs_failed">无法读取日志，请下拉重试。</string>
+    <string name="logs_view_app_events">在事件列表中查看</string>
+    <string name="logs_critical">高危</string>
+    <string name="logs_warning">警告</string>
+</resources>

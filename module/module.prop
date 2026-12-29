@@ -1,7 +1,7 @@
 id=credguard
 name=CredGuard
-version=v0.4.0-beta.1 [D]
-versionCode=7
+version=v0.4.0 [E]
+versionCode=4009000
 author=CredGuard
-description=Lightweight eBPF privilege escalation, LKM, kTLS, and SELinux monitor daemon — [D] Dopamine (Preview).
+description=Lightweight eBPF privilege escalation, LKM, kTLS, and SELinux monitor daemon — [E] Endorphin (Stable).
 updateJson=https://raw.githubusercontent.com/HoneyWhiteCloud/credguard/main/update.json

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="export_no_matches">目前沒有可匯出的事件。請調整篩選條件或重新整理日誌。</string>
+    <string name="edit_expanded">已展開</string>
+    <string name="edit_collapsed">已收合</string>
+    <string name="edit_undo_expired">草稿已更新，已保留後續修改。</string>
+    <string name="edit_unavailable">暫時無法讀取設定</string>
+    <string name="edit_unavailable_body">請檢查 Root 授權和模組狀態，讀取設定後即可編輯。已有草稿會保留。</string>
+    <string name="edit_invalid">請檢查未儲存的輸入</string>
+    <string name="edit_discard_title">捨棄所有變更？</string>
+    <string name="edit_discard_body">範圍和策略都將還原為上次儲存的設定。</string>
+    <string name="edit_short_save">儲存</string>
+    <string name="edit_custom">自訂筆數</string>
+    <string name="edit_module_version">模組 %1$s</string>
+    <string name="edit_export_note">記錄可能包含應用程式名稱、UID 和檔案路徑。請僅分享給可信任的對象。</string>
+    <string name="edit_languages_note">若守護程序語言也隨之變更，系統會重新啟動守護程序。</string>
+    <string name="edit_copy_link">複製%1$s連結</string>
+    <string name="edit_save_and_exit">儲存並離開</string>
+    <string name="export_no_picker">無法開啟檔案選擇器，可嘗試分享檔案。</string>
+    <string name="export_root_required">完整診斷包需要 Root 權限。</string>
+    <string name="export_expired">選取的記錄已失效，請確認篩選條件後重新匯出。</string>
+</resources>

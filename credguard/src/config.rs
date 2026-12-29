@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::Context;
 use credguard_common::EventKind;
-use log::{info, warn};
+use log::warn;
 use serde::{Deserialize, Serialize};
 
 use crate::procfs::ProcSnapshot;
@@ -131,6 +131,9 @@ impl SuppressionRule {
 pub struct Config {
     /// Also track `AID_SHELL` (`uid == 2000`) for syscall probes and UID escalation.
     pub watch_shell_uid: bool,
+    /// Emit regular UID escalation events. Probe attachment and independent domains stay intact.
+    pub watch_uid_escalation: bool,
+    pub suppression_enabled: bool,
     /// Also track `AID_SYSTEM` (`uid == 1000`) for syscall probes and UID escalation.
     pub watch_system_uid: bool,
     /// Include Android isolated app sandboxes (`90000..=99999`) within the monitored UID range.
@@ -218,6 +221,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             watch_shell_uid: true,
+            watch_uid_escalation: true,
+            suppression_enabled: true,
             watch_system_uid: false,
             watch_isolated_uid: true,
             uid_min: 10_000,
@@ -302,39 +307,87 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Loads configuration from `path`, falling back to defaults with a warning on failure.
-    pub fn load_or_default(path: &Path) -> Self {
-        let raw = match fs::read_to_string(path) {
-            Ok(content) => content,
-            Err(err) => {
-                warn!(
-                    "Could not read config at {}, using defaults: {}",
-                    path.display(),
-                    err
-                );
-                let mut cfg = Self::default();
-                cfg.validate();
-                return cfg;
-            }
-        };
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        Self::parse(&fs::read_to_string(path)?)
+    }
 
-        match toml::from_str::<Config>(&raw) {
-            Ok(mut cfg) => {
-                cfg.validate();
-                info!("Loaded config from {}", path.display());
-                cfg
-            }
-            Err(err) => {
-                warn!(
-                    "Failed to parse config at {}, using defaults: {}",
-                    path.display(),
-                    err
-                );
-                let mut cfg = Self::default();
-                cfg.validate();
-                cfg
+    /// Editing and backup import must not silently discard newer options on save.
+    pub fn load_editable(path: &Path) -> anyhow::Result<Self> {
+        let table: toml::Table = toml::from_str(&fs::read_to_string(path)?)?;
+        let known = serde_json::to_value(Self::default())?;
+        if table.keys().any(|key| known.get(key).is_none()) {
+            anyhow::bail!("Unsupported configuration field");
+        }
+        Self::from_table(table)
+    }
+
+    pub(crate) fn parse(raw: &str) -> anyhow::Result<Self> {
+        Self::from_table(toml::from_str(raw)?)
+    }
+
+    fn from_table(mut table: toml::Table) -> anyhow::Result<Self> {
+        if table.is_empty() {
+            anyhow::bail!("Empty configuration");
+        }
+        // Older shipped templates accidentally nested global options under the first rule.
+        let mut recovered = Vec::new();
+        if let Some(rule) = table
+            .get_mut("suppression_rules")
+            .and_then(|r| r.as_array_mut())
+            .filter(|rules| rules.len() == 1)
+            .and_then(|rules| rules[0].as_table_mut())
+            .filter(|r| {
+                r.get("name").and_then(|n| n.as_str()) == Some("protected_daemon_uid_restoration")
+                    && r.contains_key("watch_module_load")
+            })
+        {
+            for key in serde_json::to_value(Self::default())?
+                .as_object()
+                .unwrap()
+                .keys()
+            {
+                if let Some(v) = rule.remove(key) {
+                    recovered.push((key.clone(), v));
+                }
             }
         }
+        for (key, v) in recovered {
+            table.entry(key).or_insert(v);
+        }
+        let mut cfg: Self = table.try_into()?;
+        cfg.validate();
+        Ok(cfg)
+    }
+
+    pub fn load_or_default(path: &Path) -> Self {
+        Self::load(path).unwrap_or_else(|err| {
+            warn!("Failed to load {}: {err}, using defaults", path.display());
+            Self::default()
+        })
+    }
+
+    /// Mirrors configure_bpf_flags and attach_probes. Compare against the live daemon,
+    /// since someone may also have edited the file outside the control app.
+    pub fn kernel_key(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut syscalls = self.watched_syscalls.clone();
+        syscalls.sort_unstable();
+        syscalls.dedup();
+        let flags = (
+            self.uid_min,
+            self.uid_max,
+            self.target_uid_max,
+            self.watch_shell_uid,
+            self.watch_system_uid,
+            self.watch_isolated_uid,
+            self.emit_uid_restoration,
+            self.watch_cap_and_seccomp,
+            self.effective_watch_raw_sys_exit(),
+            self.watch_module_load,
+            self.watch_selinux_write,
+            self.watch_ktls,
+        );
+        format!("{:x}", Sha256::digest(format!("{flags:?}{syscalls:?}")))
     }
 
     /// Normalizes UID range bounds and string enums into safe ranges.
@@ -406,31 +459,34 @@ impl Config {
             }
         }
         let encoded = toml::to_string_pretty(self).context("failed to serialize config to TOML")?;
-        let tmp_path = path.with_extension("toml.tmp");
+        let tmp_path = path.with_extension(format!("toml.{}.tmp", std::process::id()));
         let mut opts = OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        {
-            let mut file = opts
-                .open(&tmp_path)
-                .with_context(|| format!("failed to open {}", tmp_path.display()))?;
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("failed to open {}", tmp_path.display()))?;
+        let result = (|| {
             file.write_all(encoded.as_bytes())
                 .with_context(|| format!("failed to write {}", tmp_path.display()))?;
             file.sync_all()
                 .with_context(|| format!("failed to sync {}", tmp_path.display()))?;
+            fs::rename(&tmp_path, path).with_context(|| {
+                format!(
+                    "failed to replace {} with {}",
+                    path.display(),
+                    tmp_path.display()
+                )
+            })
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
         }
-        fs::rename(&tmp_path, path).with_context(|| {
-            format!(
-                "failed to replace {} with {}",
-                path.display(),
-                tmp_path.display()
-            )
-        })?;
-        Ok(())
+        result
     }
 
     /// Returns `true` for noisy routine ART GC/Zygote/USAP startup syscalls.
@@ -464,6 +520,9 @@ impl Config {
         kind: EventKind,
         snapshot: &ProcSnapshot,
     ) -> Option<&SuppressionRule> {
+        if !self.suppression_enabled {
+            return None;
+        }
         self.suppression_rules
             .iter()
             .find(|rule| rule.matches(kind, snapshot))
@@ -582,6 +641,77 @@ fn matches_comm_list(list: Option<&Vec<String>>, comm: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_boundary() {
+        let a = Config::default();
+        let mut b = a.clone();
+        b.watch_adb_persistence = !b.watch_adb_persistence;
+        b.notify_enabled = !b.notify_enabled;
+        b.watch_privileged_exec = !b.watch_privileged_exec;
+        b.integrity_poll_secs += 1;
+        b.allowed_escalation_uids.push(12345);
+        b.watched_syscalls.reverse();
+        assert_eq!(a.kernel_key(), b.kernel_key());
+        b.uid_min += 1;
+        assert_ne!(a.kernel_key(), b.kernel_key());
+        b = a.clone();
+        b.emit_uid_restoration = !b.emit_uid_restoration;
+        assert_ne!(a.kernel_key(), b.kernel_key());
+        b = a.clone();
+        b.enhanced_mode = true;
+        assert_ne!(a.kernel_key(), b.kernel_key());
+        let mut c = b.clone();
+        c.watch_raw_sys_exit = true;
+        assert_eq!(b.kernel_key(), c.kernel_key());
+    }
+
+    #[test]
+    fn module_template_and_legacy_rules() {
+        let raw = include_str!("../../module/config.toml");
+        let table: toml::Table = toml::from_str(raw).unwrap();
+        let defaults = serde_json::to_value(Config::default()).unwrap();
+        for key in defaults.as_object().unwrap().keys() {
+            assert!(table.contains_key(key), "Missing global option {key}");
+        }
+        let cfg =
+            Config::parse(&raw.replace("watch_module_load = true", "watch_module_load = false"))
+                .unwrap();
+        assert!(!cfg.watch_module_load);
+        assert!(cfg.suppression_rules[0].is_valid());
+        let old = "[[suppression_rules]]\nname='protected_daemon_uid_restoration'\n\
+                   watch_module_load=false\nrate_limit_secs=77";
+        assert_eq!(Config::parse(old).unwrap().rate_limit_secs, 77);
+        let existing = Config::parse(&format!("rate_limit_secs=25\n{old}")).unwrap();
+        assert_eq!(existing.rate_limit_secs, 25);
+        assert!(!existing.watch_module_load);
+        assert!(Config::parse("uid_min=oops").is_err());
+    }
+
+    #[test]
+    fn editable_config_roundtrips_and_rejects_unreadable_policies() {
+        let dir = std::env::temp_dir().join(format!("credguard-config-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+        assert!(Config::load_editable(&path).is_err());
+        let mut cfg = Config::parse(include_str!("../../module/config.toml")).unwrap();
+        cfg.watch_uid_escalation = false;
+        cfg.suppression_enabled = false;
+        cfg.notify_app_package.clear();
+        cfg.write_toml_atomic(&path).unwrap();
+        let loaded = Config::load_editable(&path).unwrap();
+        assert_eq!(
+            serde_json::to_value(&cfg).unwrap(),
+            serde_json::to_value(&loaded).unwrap()
+        );
+        assert_eq!(cfg.kernel_key(), Config::load(&path).unwrap().kernel_key());
+        for invalid in ["", "# truncated", "uid_min=oops", "unknown=1"] {
+            fs::write(&path, invalid).unwrap();
+            assert!(Config::load_editable(&path).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn critical_events_ignore_syscall_allowlists() {

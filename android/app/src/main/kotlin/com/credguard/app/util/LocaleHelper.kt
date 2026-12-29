@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.os.Build
 import android.os.LocaleList
+import androidx.core.content.edit
 import java.util.Locale
 
 enum class AppLanguage(val tag: String) {
@@ -22,11 +23,20 @@ enum class AppLanguage(val tag: String) {
     }
 
     companion object {
-        fun fromTag(tag: String?): AppLanguage = when (tag?.trim()) {
-            "zh-CN", "zh_CN", "zh-Hans" -> ZH_CN
-            "zh-TW", "zh_TW", "zh-HK", "zh_HK", "zh-Hant" -> ZH_TW
-            "en", "en-US", "en_US" -> EN
-            else -> SYSTEM
+        fun fromTag(tag: String?): AppLanguage {
+            if (tag.isNullOrBlank()) return SYSTEM
+            val locale = Locale.forLanguageTag(tag.trim().replace('_', '-'))
+            return when (locale.language) {
+                "en" -> EN
+                "zh" -> when {
+                    locale.script == "Hant" -> ZH_TW
+                    locale.script == "Hans" -> ZH_CN
+                    locale.country in setOf("TW", "HK", "MO") -> ZH_TW
+                    locale.country in setOf("CN", "SG") -> ZH_CN
+                    else -> SYSTEM
+                }
+                else -> SYSTEM
+            }
         }
     }
 }
@@ -50,7 +60,7 @@ object LocaleHelper {
 
     fun applyLanguage(activity: Activity, language: AppLanguage) {
         val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().putString(KEY_LANG, language.tag).apply()
+        prefs.edit { putString(KEY_LANG, language.tag) }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val lm = activity.getSystemService(LocaleManager::class.java)
@@ -60,6 +70,10 @@ object LocaleHelper {
                 LocaleList.forLanguageTags(language.tag)
             }
         } else {
+            if (language == AppLanguage.SYSTEM) {
+                // The activity is still wrapped in the old locale until recreation.
+                activity.applicationContext.resources.configuration.locales[0]?.let { Locale.setDefault(it) }
+            }
             activity.recreate()
         }
     }

@@ -1,11 +1,13 @@
 mod adb_watch;
 mod btf;
 mod config;
+mod environment;
 mod integrity;
 mod logger;
 mod notify;
 mod procfs;
 mod selinux;
+mod status;
 mod trust;
 
 use std::{
@@ -61,7 +63,7 @@ const RATE_LIMIT_STALE_SECS: u64 = 300;
 const RATE_LIMIT_PRUNE_INTERVAL: usize = 256;
 const RELEASE_CHANNEL_BADGE: &str = match option_env!("CREDGUARD_CHANNEL_BADGE") {
     Some(badge) => badge,
-    None => "[D]",
+    None => "[E]",
 };
 const MODULE_LOAD_DEDUP_SECS: u64 = 1;
 
@@ -70,6 +72,8 @@ struct CliArgs {
     bpf: PathBuf,
     log: PathBuf,
     check_env: bool,
+    env_info_json: bool,
+    validate_config: bool,
     dump_config_json: bool,
     list_auto_allow_json: bool,
     write_config_json: Option<PathBuf>,
@@ -376,13 +380,26 @@ async fn main() -> anyhow::Result<()> {
         None => return Ok(()),
     };
 
+    if args.env_info_json {
+        println!(
+            "{}",
+            serde_json::to_string(&environment::RootEnvironmentProfile::detect())?
+        );
+        return Ok(());
+    }
     if args.check_env {
         print_env_report();
         return Ok(());
     }
-    if args.dump_config_json {
-        let cfg = Config::load_or_default(&args.config);
-        println!("{}", serde_json::to_string_pretty(&cfg)?);
+    if args.dump_config_json || args.validate_config {
+        // The editor must never replace an unreadable policy with defaults on its next save.
+        let cfg = Config::load_editable(&args.config)
+            .with_context(|| format!("failed to read config {}", args.config.display()))?;
+        if args.validate_config {
+            println!("{}", serde_json::to_string(&cfg)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&cfg)?);
+        }
         return Ok(());
     }
     if args.list_auto_allow_json {
@@ -399,6 +416,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.validate();
         cfg.write_toml_atomic(&args.config)?;
         println!("Saved config to {}", args.config.display());
+        println!("kernel_key={}", cfg.kernel_key());
         return Ok(());
     }
     if args.test_notify {
@@ -427,8 +445,8 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let config = Config::load_or_default(&args.config);
-    let locale = LocaleKind::resolve(&config.language);
+    let mut config = Config::load_or_default(&args.config);
+    let mut locale = LocaleKind::resolve(&config.language);
     let mut trusted = TrustedRegistry::from_config(&config);
     let mut sessions = AllowedSessionTracker::new();
     let mut logger = JsonlLogger::new(args.log.clone(), config.max_log_bytes)?;
@@ -472,9 +490,9 @@ async fn main() -> anyhow::Result<()> {
     let mut bpf = Ebpf::load_file(&args.bpf)
         .with_context(|| format!("failed to load eBPF object {}", args.bpf.display()))?;
 
-    let kernel_offsets = KernelOffsets::resolve(&mut bpf);
+    let (kernel_offsets, mode) = KernelOffsets::resolve(&mut bpf);
     configure_bpf_flags(&mut bpf, &config, kernel_offsets.as_ref())?;
-    let selinux_kprobe_attached = attach_probes(&mut bpf, &config)?;
+    let (selinux_kprobe_attached, hooks) = attach_probes(&mut bpf, &config)?;
 
     let ring_map = bpf
         .take_map("EVENTS")
@@ -495,16 +513,12 @@ async fn main() -> anyhow::Result<()> {
     let mut sigterm = signal(SignalKind::terminate()).context("failed to bind SIGTERM handler")?;
 
     let effective_selinux_poll = config.effective_selinux_poll_secs(selinux_kprobe_attached);
-    let selinux_enabled = effective_selinux_poll > 0;
-    let mut selinux_tick =
-        tokio::time::interval(Duration::from_secs(effective_selinux_poll.max(1)));
-    selinux_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut selinux_enabled = effective_selinux_poll > 0;
+    let mut selinux_tick = skipping_interval(effective_selinux_poll);
 
-    let integrity_enabled =
+    let mut integrity_enabled =
         config.integrity_poll_secs > 0 && (integrity.len() > 0 || !sysctl_mon.is_empty());
-    let mut integrity_tick =
-        tokio::time::interval(Duration::from_secs(config.integrity_poll_secs.max(1)));
-    integrity_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut integrity_tick = skipping_interval(config.integrity_poll_secs);
 
     info!(
         "CredGuard v{} {} daemon started (uid={}..{}, target<= {}, shell={}, system={}, isolated={}, cap_seccomp={}, adb_watch={}, enhanced={}, raw_sys_exit={}, selinux_poll={}s, auto_mgr={}, auto_root_apps={}), logging to {}",
@@ -526,8 +540,61 @@ async fn main() -> anyhow::Result<()> {
         args.log.display()
     );
 
+    let mut sighup = signal(SignalKind::hangup()).context("failed to bind SIGHUP")?;
+    let mut runtime = status::Runtime {
+        hooks,
+        mode,
+        generation: 1,
+    };
+    let managed =
+        args.config == Path::new(DEFAULT_CONFIG_PATH) && args.bpf == Path::new(DEFAULT_BPF_PATH);
+    if managed {
+        runtime.publish(Some(&config));
+    }
     loop {
         tokio::select! {
+            _ = sighup.recv() => {
+                let next = match Config::load(&args.config) {
+                    Ok(cfg) if cfg.kernel_key() == config.kernel_key() => cfg,
+                    Ok(_) => { warn!("SIGHUP requires probe reattachment; keeping current configuration"); continue; }
+                    Err(err) => { warn!("Invalid SIGHUP config; keeping current policy: {err}"); continue; }
+                };
+                if next.watch_adb_persistence && adb_watcher.is_none() {
+                    match AdbWatcher::android_default() {
+                        Ok(w) => adb_watcher = Some(w),
+                        Err(e) => { warn!("Cannot activate inotify; reload rejected: {e}"); continue; }
+                    }
+                } else if !next.watch_adb_persistence {
+                    adb_watcher = None;
+                }
+                if next.integrity_files != config.integrity_files {
+                    integrity = IntegrityMonitor::new_with_cache(&next.integrity_files, &baseline_path);
+                }
+                if (next.rate_limit_secs, next.rate_limit_by_uid_comm) != (config.rate_limit_secs, config.rate_limit_by_uid_comm) {
+                    rate_limiter = RateLimiter::new(next.rate_limit_secs, next.rate_limit_by_uid_comm);
+                }
+                if next.allowed_escalation_uids != config.allowed_escalation_uids ||
+                    next.allowed_escalation_exes != config.allowed_escalation_exes ||
+                    next.allowed_escalation_comms != config.allowed_escalation_comms ||
+                    next.notify_app_package != config.notify_app_package ||
+                    next.auto_allow_self_and_managers != config.auto_allow_self_and_managers ||
+                    next.auto_allow_root_granted_apps != config.auto_allow_root_granted_apps {
+                    trusted = TrustedRegistry::from_config(&next);
+                    sessions = AllowedSessionTracker::new();
+                }
+                notifier = Notifier::spawn(&next);
+                logger.set_max_bytes(next.max_log_bytes);
+                locale = LocaleKind::resolve(&next.language);
+                let poll = next.effective_selinux_poll_secs(selinux_kprobe_attached);
+                selinux_enabled = poll > 0;
+                selinux_tick = skipping_interval(poll);
+                integrity_enabled = next.integrity_poll_secs > 0 && (integrity.len() > 0 || !sysctl_mon.is_empty());
+                integrity_tick = skipping_interval(next.integrity_poll_secs);
+                config = next;
+                runtime.generation += 1;
+                if managed { runtime.publish(Some(&config)); }
+                info!("Applied SIGHUP generation {} without reattaching probes",runtime.generation);
+            }
             readable = async_ring.readable_mut() => {
                 let mut guard = readable.context("RingBuf AsyncFd poll failed")?;
                 let mut ctx = RuntimeContext {
@@ -592,7 +659,16 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    if managed {
+        runtime.publish(None);
+    }
     Ok(())
+}
+
+fn skipping_interval(secs: u64) -> tokio::time::Interval {
+    let mut tick = tokio::time::interval(Duration::from_secs(secs.max(1)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick
 }
 
 fn configure_bpf_flags(
@@ -759,6 +835,11 @@ fn handle_event(event: Event, ctx: &mut RuntimeContext<'_>) {
         return;
     };
 
+    if !ctx.config.watch_uid_escalation
+        && matches!(kind, EventKind::UidEscalation | EventKind::CommitCreds)
+    {
+        return;
+    }
     if kind == EventKind::PrivilegedExec && !ctx.config.watch_privileged_exec {
         return;
     }
@@ -1715,24 +1796,44 @@ fn log_integrity_violation(
     }
 }
 
-fn attach_probes(bpf: &mut Ebpf, config: &Config) -> anyhow::Result<bool> {
+fn attach_probes(bpf: &mut Ebpf, config: &Config) -> anyhow::Result<(bool, usize)> {
     attach_tracepoint(bpf, "sched_process_fork", "sched", "sched_process_fork")?;
     attach_tracepoint(bpf, "sched_process_exec", "sched", "sched_process_exec")?;
     attach_tracepoint(bpf, "sched_process_exit", "sched", "sched_process_exit")?;
 
-    try_attach_kprobe(bpf, "kp_commit_creds", "commit_creds", "kprobe");
+    let mut hooks = 3;
+    hooks += usize::from(try_attach_kprobe(
+        bpf,
+        "kp_commit_creds",
+        "commit_creds",
+        "kprobe",
+    ));
 
     if config.effective_watch_raw_sys_exit() {
         if let Err(err) = attach_tracepoint(bpf, "sys_exit_all", "raw_syscalls", "sys_exit") {
             warn!("Failed to attach raw_syscalls/sys_exit (continuing): {err:#}");
+        } else {
+            hooks += 1;
         }
     }
 
     if config.watch_module_load {
-        try_attach_kprobe(bpf, "kp_init_module", "__arm64_sys_init_module", "kprobe");
-        try_attach_kprobe(bpf, "kp_finit_module", "__arm64_sys_finit_module", "kprobe");
+        hooks += usize::from(try_attach_kprobe(
+            bpf,
+            "kp_init_module",
+            "__arm64_sys_init_module",
+            "kprobe",
+        ));
+        hooks += usize::from(try_attach_kprobe(
+            bpf,
+            "kp_finit_module",
+            "__arm64_sys_finit_module",
+            "kprobe",
+        ));
         if let Err(err) = attach_tracepoint(bpf, "tp_module_load", "module", "module_load") {
             warn!("Failed to attach module/module_load (continuing): {err:#}");
+        } else {
+            hooks += 1;
         }
     }
 
@@ -1740,6 +1841,7 @@ fn attach_probes(bpf: &mut Ebpf, config: &Config) -> anyhow::Result<bool> {
     if config.watch_selinux_write {
         if try_attach_kprobe(bpf, "kp_sel_write_enforce", "sel_write_enforce", "kprobe") {
             selinux_kprobe_attached = true;
+            hooks += 1;
         }
         if try_attach_kprobe(
             bpf,
@@ -1748,12 +1850,18 @@ fn attach_probes(bpf: &mut Ebpf, config: &Config) -> anyhow::Result<bool> {
             "kprobe",
         ) {
             selinux_kprobe_attached = true;
+            hooks += 1;
         }
     }
 
     if config.watch_ktls {
-        try_attach_kprobe(bpf, "kp_tls_init", "tls_init", "kprobe");
-        try_attach_kprobe(bpf, "kp_tcp_set_ulp", "tcp_set_ulp", "kprobe");
+        hooks += usize::from(try_attach_kprobe(bpf, "kp_tls_init", "tls_init", "kprobe"));
+        hooks += usize::from(try_attach_kprobe(
+            bpf,
+            "kp_tcp_set_ulp",
+            "tcp_set_ulp",
+            "kprobe",
+        ));
     }
 
     for syscall in &config.watched_syscalls {
@@ -1761,10 +1869,10 @@ fn attach_probes(bpf: &mut Ebpf, config: &Config) -> anyhow::Result<bool> {
             warn!("Unknown watched_syscalls entry '{syscall}', skipping");
             continue;
         };
-        try_attach_kprobe(bpf, prog_name, sym_name, "kprobe");
+        hooks += usize::from(try_attach_kprobe(bpf, prog_name, sym_name, "kprobe"));
     }
 
-    Ok(selinux_kprobe_attached)
+    Ok((selinux_kprobe_attached, hooks))
 }
 
 fn try_attach_kprobe(bpf: &mut Ebpf, prog_name: &str, fn_name: &str, kind_label: &str) -> bool {
@@ -1861,6 +1969,8 @@ fn parse_args() -> anyhow::Result<Option<CliArgs>> {
     let mut bpf = PathBuf::from(DEFAULT_BPF_PATH);
     let mut log = PathBuf::from(DEFAULT_LOG_PATH);
     let mut check_env = false;
+    let mut env_info_json = false;
+    let mut validate_config = false;
     let mut dump_config_json = false;
     let mut list_auto_allow_json = false;
     let mut write_config_json = None;
@@ -1882,6 +1992,12 @@ fn parse_args() -> anyhow::Result<Option<CliArgs>> {
                 let val = args.next().context("--log requires a path")?;
                 log = PathBuf::from(val);
             }
+            "--lock-events-fd9" => {
+                logger::lock_inherited_fd9(&log)?;
+                return Ok(None);
+            }
+            "--env-info-json" => env_info_json = true,
+            "--validate-config-json" => validate_config = true,
             "--check-env" => check_env = true,
             "--dump-config-json" => dump_config_json = true,
             "--list-auto-allow-json" => list_auto_allow_json = true,
@@ -1911,6 +2027,8 @@ fn parse_args() -> anyhow::Result<Option<CliArgs>> {
         bpf,
         log,
         check_env,
+        env_info_json,
+        validate_config,
         dump_config_json,
         list_auto_allow_json,
         write_config_json,
@@ -1925,7 +2043,7 @@ fn print_help() {
          \n\
          USAGE:\n\
            credguard [--config <path>] [--bpf <path>] [--log <path>]\n\
-                     [--check-env | --dump-config-json | --list-auto-allow-json | --write-config-json <json> | --test-notify | --reset-baseline]\n\
+                     [--check-env | --env-info-json | --validate-config-json | --dump-config-json | --list-auto-allow-json | --write-config-json <json> | --test-notify | --reset-baseline]\n\
          \n\
          DEFAULTS:\n\
            --config {DEFAULT_CONFIG_PATH}\n\

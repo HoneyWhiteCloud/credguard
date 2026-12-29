@@ -5,7 +5,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,8 +15,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.WarningAmber
-import androidx.compose.material3.AlertDialog
+import com.credguard.app.ui.designsystem.CgDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -43,6 +44,7 @@ import com.credguard.app.ui.theme.CredGuardTheme
 import com.credguard.app.R
 import com.credguard.app.data.AppInfoResolver
 import com.credguard.app.data.ResolvedAppInfo
+import com.credguard.app.ui.ANDROID_USER_OFFSET
 import com.credguard.app.ui.ConfirmRequest
 import com.credguard.app.ui.SnackbarNotice
 
@@ -129,6 +131,7 @@ fun ConfirmDialogHost(
     onDismiss: () -> Unit,
     onExportFirst: () -> Unit,
     onDiscardAndExit: () -> Unit,
+    saveIssue: String? = null,
 ) {
     when (request) {
         ConfirmRequest.StopDaemon -> SimpleConfirm(
@@ -140,29 +143,27 @@ fun ConfirmDialogHost(
             onDismiss = onDismiss,
         )
 
-        is ConfirmRequest.ClearEvents -> AlertDialog(
-            onDismissRequest = onDismiss,
-            icon = { Icon(Icons.Rounded.WarningAmber, contentDescription = null) },
-            title = { Text(stringResource(R.string.dialog_clear_events_title)) },
-            text = {
-                Text(stringResource(R.string.rd_dialog_clear_events_body, request.total, request.critical))
-            },
-            confirmButton = {
-                TextButton(onClick = onConfirm) {
-                    Text(stringResource(R.string.dialog_clear_events_confirm), color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(onClick = onExportFirst) { Text(stringResource(R.string.rd_action_export_first)) }
-                    TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
-                }
-            },
-        )
+        is ConfirmRequest.ClearEvents, ConfirmRequest.PruneHistory -> {
+            val clear = request as? ConfirmRequest.ClearEvents
+            ActionDialog(
+                title = stringResource(if (clear == null) R.string.rd_dialog_prune_title else R.string.dialog_clear_events_title),
+                message = stringResource(if (clear == null) R.string.rd_dialog_prune_body else R.string.rd_dialog_clear_events_body),
+                onDismiss = onDismiss,
+                icon = Icons.Rounded.DeleteOutline,
+                alternate = DialogAction(stringResource(R.string.rd_action_export_first), onExportFirst, icon = Icons.Rounded.FileDownload),
+                confirm = DialogAction(
+                    stringResource(if (clear == null) R.string.rd_action_prune else R.string.dialog_clear_events_confirm),
+                    onConfirm,
+                    destructive = true,
+                ),
+            ) {
+                if (clear != null) EventLogCounts(clear)
+            }
+        }
 
         is ConfirmRequest.ResetBaseline -> {
             val tampered = request.tamperedPaths
-            AlertDialog(
+            CgDialog(
                 onDismissRequest = onDismiss,
                 icon = { Icon(Icons.Rounded.WarningAmber, contentDescription = null) },
                 title = { Text(stringResource(R.string.rd_dialog_reset_baseline_title)) },
@@ -173,7 +174,7 @@ fun ConfirmDialogHost(
                             Spacer(modifier = Modifier.height(12.dp))
                             WarningBox(
                                 title = stringResource(R.string.rd_dialog_reset_baseline_tampered, tampered.size),
-                                lines = tampered.take(5) + if (tampered.size > 5) listOf("…") else emptyList(),
+                                lines = tampered,
                             )
                         }
                     }
@@ -194,18 +195,15 @@ fun ConfirmDialogHost(
             )
         }
 
-        is ConfirmRequest.PruneHistory -> SimpleConfirm(
-            title = stringResource(R.string.rd_dialog_prune_title),
-            body = stringResource(R.string.rd_dialog_prune_body, request.estimated),
-            confirmLabel = stringResource(R.string.rd_action_prune),
-            destructive = true,
-            onConfirm = onConfirm,
-            onDismiss = onDismiss,
-        )
-
         is ConfirmRequest.AllowUid -> {
             val info = resolvedApps[request.uid] ?: AppInfoResolver.getCachedInfo(request.uid)
-            AlertDialog(
+            val uidLabel = "UID ${request.uid}"
+            val label = request.label.ifBlank { uidLabel }
+            val details = listOfNotNull(
+                uidLabel.takeUnless { it == label },
+                request.packageName?.takeIf { it.isNotBlank() },
+            )
+            CgDialog(
                 onDismissRequest = onDismiss,
                 title = { Text(stringResource(R.string.rd_dialog_allow_title)) },
                 text = {
@@ -215,24 +213,30 @@ fun ConfirmDialogHost(
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = request.label,
+                                    text = label,
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = "${request.packageName ?: "-"} · UID ${request.uid}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                if (details.isNotEmpty()) {
+                                    Text(
+                                        text = details.joinToString("\n"),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                         Spacer(modifier = Modifier.height(12.dp))
-                        Text(stringResource(R.string.rd_dialog_allow_body, request.escalationCount))
+                        Text(
+                            stringResource(
+                                if (request.uid < ANDROID_USER_OFFSET) R.string.rd_dialog_allow_body
+                                else R.string.refine_allow_profile,
+                                request.escalationCount,
+                            ),
+                        )
                         Spacer(modifier = Modifier.height(10.dp))
                         WarningBox(
                             title = stringResource(R.string.rd_dialog_allow_warning_title),
@@ -243,10 +247,8 @@ fun ConfirmDialogHost(
                 confirmButton = {
                     TextButton(onClick = onConfirm) {
                         Text(
-                            stringResource(R.string.rd_action_allow_app, request.label),
+                            stringResource(R.string.rd_action_allow_app, uidLabel),
                             color = MaterialTheme.colorScheme.error,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 },
@@ -256,21 +258,14 @@ fun ConfirmDialogHost(
             )
         }
 
-        is ConfirmRequest.LeaveUnsaved -> AlertDialog(
-            onDismissRequest = onDismiss,
-            title = { Text(stringResource(R.string.rd_dialog_leave_title, request.changedCount)) },
-            text = { Text(stringResource(R.string.rd_dialog_leave_body)) },
-            confirmButton = {
-                TextButton(onClick = onConfirm) { Text(stringResource(R.string.action_save_reload)) }
-            },
-            dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(onClick = onDiscardAndExit) {
-                        Text(stringResource(R.string.rd_action_discard_exit), color = MaterialTheme.colorScheme.error)
-                    }
-                    TextButton(onClick = onDismiss) { Text(stringResource(R.string.rd_action_keep_editing)) }
-                }
-            },
+        is ConfirmRequest.LeaveUnsaved -> ActionDialog(
+            title = if (saveIssue != null) stringResource(R.string.edit_invalid)
+                else stringResource(R.string.rd_dialog_leave_title, request.changedCount),
+            message = saveIssue ?: stringResource(request.action.hint),
+            onDismiss = onDismiss,
+            cancelLabel = stringResource(R.string.rd_action_keep_editing),
+            alternate = DialogAction(stringResource(R.string.rd_action_discard_exit), onDiscardAndExit, destructive = true),
+            confirm = if (saveIssue == null) DialogAction(stringResource(R.string.edit_save_and_exit), onConfirm) else null,
         )
     }
 }
@@ -280,21 +275,15 @@ fun TestNotifyChoiceDialog(
     changedCount: Int,
     onSaveAndTest: () -> Unit,
     onTestSaved: () -> Unit,
+    saveIssue: String? = null,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.rd_dialog_test_title)) },
-        text = { Text(stringResource(R.string.rd_dialog_test_body, changedCount)) },
-        confirmButton = {
-            TextButton(onClick = onSaveAndTest) { Text(stringResource(R.string.rd_action_save_and_test)) }
-        },
-        dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = onTestSaved) { Text(stringResource(R.string.rd_action_test_saved)) }
-                TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
-            }
-        },
+    ActionDialog(
+        title = stringResource(R.string.rd_dialog_test_title),
+        message = saveIssue ?: stringResource(R.string.rd_dialog_test_body, changedCount),
+        onDismiss = onDismiss,
+        alternate = DialogAction(stringResource(R.string.rd_action_test_saved), onTestSaved),
+        confirm = if (saveIssue == null) DialogAction(stringResource(R.string.rd_action_save_and_test), onSaveAndTest) else null,
     )
 }
 
@@ -307,7 +296,7 @@ private fun SimpleConfirm(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
+    CgDialog(
         onDismissRequest = onDismiss,
         icon = if (destructive) {
             { Icon(Icons.Rounded.WarningAmber, contentDescription = null) }

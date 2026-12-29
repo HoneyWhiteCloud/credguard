@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# shellcheck source=/dev/null
 [[ -f "$HOME/.cargo/env" ]] && source "$HOME/.cargo/env"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODULE_DIR="$ROOT_DIR/module"
 BIN_OUT_DIR="$MODULE_DIR/bin"
-DIST_DIR="$ROOT_DIR/dist"
-VERSION="${CREDGUARD_VERSION:-${VERSION:-v0.4.0-beta.1}}"
+DIST_DIR="${CREDGUARD_DIST_DIR:-$ROOT_DIR/dist}"
+VERSION="${CREDGUARD_VERSION:-${VERSION:-v0.4.0}}"
 ZIP_PATH="$DIST_DIR/credguard-$VERSION.zip"
 
 BUILD_EBPF=1
@@ -361,6 +362,7 @@ if [[ "$MAKE_ZIP" -eq 1 ]]; then
   chmod 0755 "$STAGE_DIR/bin/credguard"
   for script_file in \
     "$STAGE_DIR/customize.sh" \
+    "$STAGE_DIR/action.sh" \
     "$STAGE_DIR/service.sh" \
     "$STAGE_DIR/uninstall.sh" \
     "$STAGE_DIR/META-INF/com/google/android/update-binary"; do

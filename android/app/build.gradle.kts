@@ -6,15 +6,15 @@ plugins {
 val resolvedVersionCode = (findProperty("credguardVersionCode") as String?)
   ?.toIntOrNull()
   ?: System.getenv("CREDGUARD_VERSION_CODE")?.toIntOrNull()
-  ?: 7
+  ?: 4009000
 val resolvedVersionName = (findProperty("credguardVersionName") as String?)
   ?.takeIf { it.isNotBlank() }
   ?: System.getenv("CREDGUARD_VERSION_NAME")?.takeIf { it.isNotBlank() }
-  ?: "0.4.0-beta.1"
+  ?: "0.4.0"
 val resolvedChannelBadge = (findProperty("credguardChannelBadge") as String?)
   ?.takeIf { it.isNotBlank() }
   ?: System.getenv("CREDGUARD_CHANNEL_BADGE")?.takeIf { it.isNotBlank() }
-  ?: "[D]"
+  ?: "[E]"
 
 val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
 val keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
@@ -28,11 +28,14 @@ val hasReleaseSigning = keystorePath != null &&
 
 android {
   namespace = "com.credguard.app"
-  compileSdk = 36
+  compileSdk {
+    version = release(37) { minorApiLevel = 1 }
+  }
   defaultConfig {
     applicationId = "com.credguard.app"
     minSdk = 31
-    targetSdk = 36
+    targetSdk = 37
+    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     versionCode = resolvedVersionCode
     versionName = resolvedVersionName
     resValue("string", "app_version_badge", "v$resolvedVersionName $resolvedChannelBadge")
@@ -73,6 +76,13 @@ android {
     shaders = false
   }
 
+  // The offline language picker must work even on split APK installs.
+  bundle {
+    language {
+      enableSplit = false
+    }
+  }
+
   packaging {
     resources {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -111,10 +121,9 @@ dependencies {
   androidTestImplementation(libs.androidx.compose.ui.test.junit4)
   debugImplementation(libs.androidx.compose.ui.test.manifest)
 
-  // Local tests: jUnit, coroutines, Android runner
+  // Local JVM tests
   testImplementation(libs.junit)
-  testImplementation(libs.kotlinx.coroutines.test)
-  testImplementation("org.json:json:20240303")
+  testImplementation(libs.json)
 
   // Instrumented tests: jUnit rules and runners
   androidTestImplementation(libs.androidx.test.core)

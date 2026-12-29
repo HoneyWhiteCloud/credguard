@@ -6,11 +6,12 @@ import androidx.compose.ui.tooling.preview.Preview
 import com.credguard.app.ui.theme.CredGuardTheme
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
-import androidx.activity.compose.BackHandler
+import androidx.core.net.toUri
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.credguard.app.ui.designsystem.*
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,11 +22,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -38,20 +41,11 @@ import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.NewReleases
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.WifiOff
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,7 +58,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -88,331 +82,271 @@ fun ProjectAboutScreen(
     snackbarHostState: SnackbarHostState,
     onBack: () -> Unit,
     onCopyText: (String, String) -> Unit,
-    onShowMessage: (String) -> Unit,
+    onCopyFallback: (String, String) -> Unit,
 ) {
-    BackHandler(onBack = onBack)
 
     val context = LocalContext.current
-    val noBrowserCopiedMsg = stringResource(R.string.msg_no_browser_copied)
 
     fun openExternalLink(label: String, url: String) {
         val opened = openInExternalBrowser(context, url)
         if (!opened) {
-            onCopyText(label, url)
-            onShowMessage(noBrowserCopiedMsg)
+            onCopyFallback(label, url)
         }
     }
 
-    val versionBadge = state.status.moduleVersion ?: stringResource(R.string.app_version_badge)
+    val versionBadge = stringResource(R.string.app_version_badge)
 
-    Scaffold(
+    val scrollState = rememberLazyListState()
+    CgScaffold(
+        activeList = scrollState,
         modifier = Modifier.fillMaxSize(),
         topBar = {
-            TopAppBar(
+            CgTopBar(
                 title = {
                     Text(
                         text = stringResource(R.string.project_about_title),
-                        style = MaterialTheme.typography.titleLarge,
+                        style = topBarTitleStyle(),
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    CgIconButton(onClick = onBack) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                             contentDescription = stringResource(R.string.action_back),
                         )
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                ),
             )
         },
         snackbarHost = { com.credguard.app.ui.components.CredGuardSnackbarHost(hostState = snackbarHostState) },
-    ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            item { Spacer(modifier = Modifier.height(4.dp)) }
+    ) { insets ->
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+            LazyColumn(
+                state = scrollState,
+                contentPadding = insets,
+                modifier = Modifier
+                    .widthIn(max = 760.dp)
+                    .fillMaxSize()
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                item { Spacer(modifier = Modifier.height(4.dp)) }
 
-            // Hero Brand Card
-            item {
-                ElevatedCard(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(22.dp),
-                    colors = CardDefaults.elevatedCardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    ),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(20.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                // Hero Brand Card
+                item {
+                    CgCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(20.dp),
+                        tint = MaterialTheme.colorScheme.surfaceContainerLow,
                     ) {
-                        BrandShieldEmblem()
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = stringResource(R.string.app_name),
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer,
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
+                            BrandShieldEmblem()
+                            Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                text = versionBadge,
-                                style = MaterialTheme.typography.labelMedium.merge(TabularTextStyle),
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                text = stringResource(R.string.app_name),
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
                             )
-                        }
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Text(
-                            text = stringResource(R.string.project_tagline),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            FeatureBadge(stringResource(R.string.project_badge_ebpf))
-                            FeatureBadge(stringResource(R.string.project_badge_zero_net))
-                            FeatureBadge(stringResource(R.string.project_badge_license))
+                            Spacer(modifier = Modifier.height(6.dp))
+                            CgSurface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                            ) {
+                                Text(
+                                    text = versionBadge,
+                                    style = MaterialTheme.typography.labelMedium.merge(TabularTextStyle),
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                                )
+                            }
+                            state.status.moduleVersion?.let { moduleVersion ->
+                                Text(
+                                    stringResource(R.string.edit_module_version, moduleVersion),
+                                    style = MaterialTheme.typography.bodySmall.merge(TabularTextStyle),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(top = 6.dp),
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = stringResource(R.string.project_tagline),
+                                textAlign = TextAlign.Center,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                FeatureBadge(stringResource(R.string.project_badge_ebpf))
+                                FeatureBadge(stringResource(R.string.project_badge_zero_net))
+                                FeatureBadge(stringResource(R.string.project_badge_license))
+                            }
                         }
                     }
                 }
-            }
 
-            // GitHub Repository Links
-            item {
-                SectionCard(
-                    title = stringResource(R.string.project_section_github_title),
-                    subtitle = stringResource(R.string.project_section_github_subtitle),
-                ) {
-                    LinkRowItem(
-                        icon = Icons.Rounded.Code,
-                        title = stringResource(R.string.project_link_repo_title),
-                        subtitle = "github.com/HoneyWhiteCloud/credguard",
-                        onOpen = { openExternalLink("CredGuard GitHub", GITHUB_REPO_URL) },
-                        onCopy = { onCopyText("CredGuard GitHub", GITHUB_REPO_URL) },
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                    LinkRowItem(
-                        icon = Icons.Rounded.NewReleases,
-                        title = stringResource(R.string.project_link_releases_title),
-                        subtitle = "github.com/HoneyWhiteCloud/credguard/releases",
-                        onOpen = { openExternalLink("CredGuard Releases", GITHUB_RELEASES_URL) },
-                        onCopy = { onCopyText("CredGuard Releases", GITHUB_RELEASES_URL) },
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                    LinkRowItem(
-                        icon = Icons.Rounded.BugReport,
-                        title = stringResource(R.string.project_link_issues_title),
-                        subtitle = "github.com/HoneyWhiteCloud/credguard/issues",
-                        onOpen = { openExternalLink("CredGuard Issues", GITHUB_ISSUES_URL) },
-                        onCopy = { onCopyText("CredGuard Issues", GITHUB_ISSUES_URL) },
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                    LinkRowItem(
-                        icon = Icons.Rounded.Verified,
-                        title = stringResource(R.string.project_link_actions_title),
-                        subtitle = "github.com/HoneyWhiteCloud/credguard/actions",
-                        onOpen = { openExternalLink("CredGuard Actions", GITHUB_ACTIONS_URL) },
-                        onCopy = { onCopyText("CredGuard Actions", GITHUB_ACTIONS_URL) },
-                    )
+                // GitHub Repository Links
+                item {
+                    SectionCard(
+                        title = stringResource(R.string.project_section_github_title),
+                        subtitle = stringResource(R.string.project_section_github_subtitle),
+                    ) {
+                        LinkRowItem(
+                            icon = Icons.Rounded.Code,
+                            title = stringResource(R.string.project_link_repo_title),
+                            subtitle = GITHUB_REPO_URL.removePrefix("https://"),
+                            onOpen = { openExternalLink("CredGuard GitHub", GITHUB_REPO_URL) },
+                            onCopy = { onCopyText("CredGuard GitHub", GITHUB_REPO_URL) },
+                        )
+                        CgDivider(modifier = Modifier.padding(vertical = 4.dp))
+                        LinkRowItem(
+                            icon = Icons.Rounded.NewReleases,
+                            title = stringResource(R.string.project_link_releases_title),
+                            subtitle = GITHUB_RELEASES_URL.removePrefix("https://"),
+                            onOpen = { openExternalLink("CredGuard Releases", GITHUB_RELEASES_URL) },
+                            onCopy = { onCopyText("CredGuard Releases", GITHUB_RELEASES_URL) },
+                        )
+                        CgDivider(modifier = Modifier.padding(vertical = 4.dp))
+                        LinkRowItem(
+                            icon = Icons.Rounded.BugReport,
+                            title = stringResource(R.string.project_link_issues_title),
+                            subtitle = GITHUB_ISSUES_URL.removePrefix("https://"),
+                            onOpen = { openExternalLink("CredGuard Issues", GITHUB_ISSUES_URL) },
+                            onCopy = { onCopyText("CredGuard Issues", GITHUB_ISSUES_URL) },
+                        )
+                        CgDivider(modifier = Modifier.padding(vertical = 4.dp))
+                        LinkRowItem(
+                            icon = Icons.Rounded.Verified,
+                            title = stringResource(R.string.project_link_actions_title),
+                            subtitle = GITHUB_ACTIONS_URL.removePrefix("https://"),
+                            onOpen = { openExternalLink("CredGuard Actions", GITHUB_ACTIONS_URL) },
+                            onCopy = { onCopyText("CredGuard Actions", GITHUB_ACTIONS_URL) },
+                        )
+                    }
                 }
-            }
 
-            // Maintainers & Contributors
-            item {
-                SectionCard(
-                    title = stringResource(R.string.project_section_contributors_title),
-                    subtitle = stringResource(R.string.project_section_contributors_subtitle),
-                ) {
-                    val maintainerName = stringResource(R.string.project_maintainer_name)
-                    val maintainerHandle = stringResource(R.string.project_maintainer_handle)
-                    val shape = RoundedCornerShape(14.dp)
-                    Surface(
-                        shape = shape,
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(shape)
-                            .clickable {
-                                openExternalLink(maintainerName, GITHUB_MAINTAINER_URL)
-                            },
+                // Maintainers & Contributors
+                item {
+                    SectionCard(
+                        title = stringResource(R.string.project_section_contributors_title),
+                        subtitle = stringResource(R.string.project_section_contributors_subtitle),
+                    ) {
+                        val maintainerName = stringResource(R.string.project_maintainer_name)
+                        LinkRowItem(
+                            icon = Icons.Rounded.Code,
+                            title = maintainerName,
+                            subtitle = stringResource(R.string.project_role_creator_maintainer),
+                            onOpen = { openExternalLink(maintainerName, GITHUB_MAINTAINER_URL) },
+                            onCopy = { onCopyText(maintainerName, GITHUB_MAINTAINER_URL) },
+                        )
+                        CgDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                        LinkRowItem(
+                            icon = Icons.Rounded.Groups,
+                            title = stringResource(R.string.project_contributors_all_title),
+                            subtitle = stringResource(R.string.project_contributors_all_desc),
+                            onOpen = { openExternalLink("CredGuard Contributors", GITHUB_CONTRIBUTORS_URL) },
+                            onCopy = { onCopyText("CredGuard Contributors", GITHUB_CONTRIBUTORS_URL) },
+                        )
+                        CgDivider(modifier = Modifier.padding(vertical = 4.dp))
+                        LinkRowItem(
+                            icon = Icons.AutoMirrored.Rounded.MergeType,
+                            title = stringResource(R.string.project_pr_title),
+                            subtitle = stringResource(R.string.project_pr_desc),
+                            onOpen = { openExternalLink("CredGuard Pull Requests", GITHUB_PULLS_URL) },
+                            onCopy = { onCopyText("CredGuard Pull Requests", GITHUB_PULLS_URL) },
+                        )
+                    }
+                }
+
+                // Open-Source Ecosystem & Credits
+                item {
+                    SectionCard(
+                        title = stringResource(R.string.project_section_credits_title),
+                        subtitle = stringResource(R.string.project_section_credits_subtitle),
+                    ) {
+                        CreditItem(
+                            title = stringResource(R.string.project_credit_aya_title),
+                            description = stringResource(R.string.project_credit_aya_desc),
+                            onClick = { openExternalLink("aya-rs", AYA_RS_URL) },
+                        )
+                        CgDivider(modifier = Modifier.padding(vertical = 6.dp))
+                        CreditItem(
+                            title = stringResource(R.string.project_credit_root_title),
+                            description = stringResource(R.string.project_credit_root_desc),
+                            onClick = null,
+                        )
+                        CgDivider(modifier = Modifier.padding(vertical = 6.dp))
+                        CreditItem(
+                            title = stringResource(R.string.project_credit_compose_title),
+                            description = stringResource(R.string.project_credit_compose_desc),
+                            onClick = null,
+                        )
+                    }
+                }
+
+                // Zero-Network Privacy Pledge
+                item {
+                    CgCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(20.dp),
+                        tint = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.Top,
                         ) {
-                            Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                modifier = Modifier.size(44.dp),
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = "HW",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    )
-                                }
-                            }
+                            Icon(
+                                imageVector = Icons.Rounded.WifiOff,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier
+                                    .padding(top = 2.dp)
+                                    .size(22.dp),
+                            )
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        text = maintainerName,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Text(
-                                        text = maintainerHandle,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
-                                }
-                                Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = stringResource(R.string.project_role_creator_maintainer),
+                                    text = stringResource(R.string.project_privacy_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = stringResource(R.string.project_privacy_body),
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 )
                             }
-                            IconButton(
-                                onClick = { onCopyText(maintainerName, GITHUB_MAINTAINER_URL) },
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ContentCopy,
-                                    contentDescription = stringResource(R.string.action_copy_link),
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                                contentDescription = stringResource(R.string.action_open_external),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    LinkRowItem(
-                        icon = Icons.Rounded.Groups,
-                        title = stringResource(R.string.project_contributors_all_title),
-                        subtitle = stringResource(R.string.project_contributors_all_desc),
-                        onOpen = { openExternalLink("CredGuard Contributors", GITHUB_CONTRIBUTORS_URL) },
-                        onCopy = { onCopyText("CredGuard Contributors", GITHUB_CONTRIBUTORS_URL) },
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-                    LinkRowItem(
-                        icon = Icons.AutoMirrored.Rounded.MergeType,
-                        title = stringResource(R.string.project_pr_title),
-                        subtitle = stringResource(R.string.project_pr_desc),
-                        onOpen = { openExternalLink("CredGuard Pull Requests", GITHUB_PULLS_URL) },
-                        onCopy = { onCopyText("CredGuard Pull Requests", GITHUB_PULLS_URL) },
-                    )
-                }
-            }
-
-            // Open-Source Ecosystem & Credits
-            item {
-                SectionCard(
-                    title = stringResource(R.string.project_section_credits_title),
-                    subtitle = stringResource(R.string.project_section_credits_subtitle),
-                ) {
-                    CreditItem(
-                        title = stringResource(R.string.project_credit_aya_title),
-                        description = stringResource(R.string.project_credit_aya_desc),
-                        onClick = { openExternalLink("aya-rs", AYA_RS_URL) },
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
-                    CreditItem(
-                        title = stringResource(R.string.project_credit_root_title),
-                        description = stringResource(R.string.project_credit_root_desc),
-                        onClick = null,
-                    )
-                    HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
-                    CreditItem(
-                        title = stringResource(R.string.project_credit_compose_title),
-                        description = stringResource(R.string.project_credit_compose_desc),
-                        onClick = null,
-                    )
-                }
-            }
-
-            // Zero-Network Privacy Pledge
-            item {
-                ElevatedCard(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.elevatedCardColors(
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
-                    ),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.WifiOff,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier
-                                .padding(top = 2.dp)
-                                .size(22.dp),
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.project_privacy_title),
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = stringResource(R.string.project_privacy_body),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            )
                         }
                     }
                 }
-            }
 
-            item { Spacer(modifier = Modifier.height(24.dp)) }
+                item { Spacer(modifier = Modifier.height(24.dp)) }
+            }
         }
     }
 }
 
 @Composable
 private fun BrandShieldEmblem() {
-    val isDark = isSystemInDarkTheme()
+    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val surfaceColor = if (isDark) Color(0xFF003B52) else Color(0xFF00506E)
-    Surface(
+    CgSurface(
         shape = RoundedCornerShape(18.dp),
         color = surfaceColor,
         shadowElevation = 4.dp,
@@ -466,7 +400,7 @@ private fun BrandShieldEmblem() {
 
 @Composable
 private fun FeatureBadge(text: String) {
-    Surface(
+    CgSurface(
         shape = RoundedCornerShape(8.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
     ) {
@@ -487,51 +421,56 @@ private fun LinkRowItem(
     onOpen: () -> Unit,
     onCopy: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(12.dp)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .clickable(onClick = onOpen)
-            .padding(horizontal = 4.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(22.dp),
-        )
-        Spacer(modifier = Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        IconButton(onClick = onCopy) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        // Keep copying a distinct target. A near miss must not open an external app.
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(
+                    onClickLabel = stringResource(R.string.action_open_external),
+                    role = Role.Button,
+                    onClick = onOpen,
+                )
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 4.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Icon(
-                imageVector = Icons.Rounded.ContentCopy,
-                contentDescription = stringResource(R.string.action_copy_link),
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(22.dp),
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(modifier = Modifier.width(4.dp))
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(18.dp),
             )
         }
-        Icon(
-            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-            contentDescription = stringResource(R.string.action_open_external),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(18.dp),
-        )
+        Spacer(modifier = Modifier.width(4.dp))
+        CgIconButton(onClick = onCopy) {
+            Icon(
+                imageVector = Icons.Rounded.ContentCopy,
+                contentDescription = stringResource(R.string.edit_copy_link, title),
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 
@@ -545,7 +484,12 @@ private fun CreditItem(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
+            .clickable(
+                onClickLabel = stringResource(R.string.action_open_external),
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .heightIn(min = 48.dp)
             .padding(horizontal = 4.dp, vertical = 4.dp)
     } else {
         Modifier
@@ -573,7 +517,7 @@ private fun CreditItem(
             Spacer(modifier = Modifier.width(8.dp))
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                contentDescription = stringResource(R.string.action_open_external),
+                contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(16.dp),
             )
@@ -583,7 +527,7 @@ private fun CreditItem(
 
 private fun openInExternalBrowser(context: Context, url: String): Boolean {
     return runCatching {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+        val intent = Intent(Intent.ACTION_VIEW, url.toUri()).apply {
             addCategory(Intent.CATEGORY_BROWSABLE)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -605,7 +549,7 @@ fun ProjectAboutScreenPreview() {
             snackbarHostState = SnackbarHostState(),
             onBack = {},
             onCopyText = { _, _ -> },
-            onShowMessage = {},
+            onCopyFallback = { _, _ -> },
         )
     }
 }

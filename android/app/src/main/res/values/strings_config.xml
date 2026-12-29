@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cfg_preset_title">Monitoring profile</string>
+    <string name="cfg_preset_help">A profile also sets rate limits and polling intervals.</string>
+    <string name="cfg_custom">Custom settings. A profile replaces custom monitoring, rate limits and polling intervals.</string>
+    <string name="cfg_balanced">Monitor apps and Shell, filter ART noise and skip enhanced mode.</string>
+    <string name="cfg_minimal">Watch elevation to root only. Skip kTLS and syscall sampling to reduce overhead.</string>
+    <string name="cfg_strict">Include system services, enable enhanced mode and sample all eight syscall types.</string>
+    <string name="cfg_enhanced">Enable global syscall exit tracing, SELinux polling and context collection. This adds overhead and can make monitoring more detectable. Turning it off resets tracing and polling to defaults.</string>
+    <string name="cfg_uid_help">Shell and System have separate switches. Isolated apps must also fall within the source range.</string>
+    <string name="cfg_isolated_inactive">The current source range excludes isolated apps, even with this switch on.</string>
+    <string name="cfg_enhanced_locked">Required by enhanced mode. Turn off enhanced mode to change this.</string>
+    <string name="cfg_exec_locked">Enable privileged execution auditing first.</string>
+    <string name="cfg_hardening_help">Separate from your draft. Enabling applies immediately. Disabling only removes the startup flag.</string>
+    <string name="cfg_enable_hardening">Enable hardening</string>
+    <string name="cfg_disable_hardening">Disable at startup</string>
+    <string name="cfg_enable_impact">CredGuard will immediately restrict io_uring, userfaultfd and perf_event where supported, and reapply the restrictions at startup. Some apps may stop working correctly. Discarding your draft will not undo this.</string>
+    <string name="cfg_disable_impact">CredGuard will stop applying restrictions at startup. This leaves current kernel values unchanged. Restart the device to reload its startup settings.</string>
+    <string name="cfg_uid_effect">Allowing an app also silences elevation alerts for other apps sharing its ID across user profiles.</string>
+    <string name="cfg_fallback">Use Shell as a fallback</string>
+    <string name="cfg_fallback_help">Use Shell if app delivery cannot be confirmed or the package name is empty.</string>
+    <string name="cfg_package_label">Receiver package</string>
+    <string name="cfg_invalid_package">Use only English letters, digits, dots and underscores in the receiver package.</string>
+    <string name="cfg_no_delivery">No delivery route. Enter a package name or enable Shell fallback.</string>
+    <string name="cfg_events_help">Choose which types can trigger alerts. Clearing the last selection restores all types. The severity filter still applies.</string>
+    <string name="cfg_all_events">All types</string>
+    <string name="cfg_saved_wake">Background wake settings still apply to %1$s until you save.</string>
+    <string name="cfg_settings_unavailable">Unable to open system notification settings.</string>
+    <string name="cfg_selinux_poll">SELinux polling (s)</string>
+    <string name="cfg_selinux_auto">At 0, enhanced mode polls every 5 seconds. Otherwise polling is off unless the SELinux hook is enabled but unavailable, when it runs every 10 seconds.</string>
+    <string name="cfg_apply_count">Apply (%1$d)</string>
+    <string name="cfg_search_app">App, package or UID</string>
+</resources>

@@ -419,7 +419,7 @@ def read_changelog_heading_line(changelog_path: pathlib.Path, semver_version: st
         return ""
     text = changelog_path.read_text(encoding="utf-8")
     m = re.search(
-        rf"^##\s+\[?{re.escape(semver_version)}\]?[^\n]*$",
+        rf"^##\s+\[?{re.escape(semver_version)}\]?(?=\s|$)[^\n]*$",
         text,
         re.MULTILINE,
     )

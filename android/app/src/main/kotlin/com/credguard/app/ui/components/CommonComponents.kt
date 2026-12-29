@@ -2,29 +2,50 @@
 
 package com.credguard.app.ui.components
 
+import com.credguard.app.ui.designsystem.CgSectionCard
+import com.credguard.app.ui.designsystem.CgSwitchRow
+import com.credguard.app.ui.designsystem.LocalMotion
+import com.credguard.app.ui.designsystem.CgBottomSheet
+import com.credguard.app.ui.theme.statusOkDark
+import com.credguard.app.ui.theme.statusOkLight
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.ui.tooling.preview.Preview
 import com.credguard.app.ui.theme.CredGuardTheme
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.annotation.StringRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.error
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,8 +60,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -55,30 +74,23 @@ import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.InputChip
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -99,10 +111,9 @@ import androidx.compose.ui.unit.dp
 import com.credguard.app.R
 import com.credguard.app.data.ResolvedAppInfo
 import com.credguard.app.ui.ExportFormat
-import com.credguard.app.ui.theme.statusOkDark
-import com.credguard.app.ui.theme.statusOkLight
 
 fun Modifier.pressScale(enabled: Boolean = true, targetScale: Float = 0.96f): Modifier = composed {
+    if (!enabled || !LocalMotion.current) return@composed this
     var pressed by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
         targetValue = if (enabled && pressed) targetScale else 1f,
@@ -119,22 +130,25 @@ fun Modifier.pressScale(enabled: Boolean = true, targetScale: Float = 0.96f): Mo
             awaitEachGesture {
                 awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                 pressed = true
-                waitForUpOrCancellation(pass = PointerEventPass.Initial)
-                pressed = false
+                try {
+                    waitForUpOrCancellation(pass = PointerEventPass.Initial)
+                } finally {
+                    pressed = false
+                }
             }
         }
 }
 
 @Composable
 fun PulsingStatusDot(active: Boolean, modifier: Modifier = Modifier) {
-    val isDark = isSystemInDarkTheme()
+    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val dotColor = if (active) {
         if (isDark) statusOkDark else statusOkLight
     } else {
         MaterialTheme.colorScheme.error
     }
 
-    if (active) {
+    if (active && LocalMotion.current) {
         val transition = rememberInfiniteTransition(label = "status_pulse")
         val ringScale by transition.animateFloat(
             initialValue = 1f,
@@ -178,10 +192,10 @@ fun PulsingStatusDot(active: Boolean, modifier: Modifier = Modifier) {
 fun AppIconBadge(
     info: ResolvedAppInfo?,
     icon: ImageBitmap?,
-    size: Dp = 36.dp,
     modifier: Modifier = Modifier,
+    size: Dp = 36.dp,
 ) {
-    val isDark = isSystemInDarkTheme()
+    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val radius = (size.value * 0.28f).dp
     val shape = RoundedCornerShape(radius)
     val outlineColor = if (isDark) Color.White.copy(alpha = 0.1f) else Color.Black.copy(alpha = 0.1f)
@@ -189,7 +203,7 @@ fun AppIconBadge(
     if (icon != null) {
         Image(
             bitmap = icon,
-            contentDescription = info?.label,
+            contentDescription = null,
             contentScale = ContentScale.Crop,
             modifier = modifier
                 .size(size)
@@ -234,59 +248,22 @@ fun AppIconBadge(
 @Composable
 fun SectionCard(
     title: String,
-    subtitle: String? = null,
-    trailing: @Composable (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    subtitle: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    ElevatedCard(
-        modifier = modifier
-            .fillMaxWidth()
-            .animateContentSize(animationSpec = spring(stiffness = 450f, dampingRatio = 0.95f)),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        ),
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    if (!subtitle.isNullOrBlank()) {
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-                if (trailing != null) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    trailing()
-                }
-            }
-            Spacer(modifier = Modifier.height(12.dp))
-            content()
-        }
-    }
+    CgSectionCard(title, modifier, subtitle, content = content)
 }
 
 @Composable
 fun ExpandableRowSection(
     title: String,
     initialExpanded: Boolean = false,
+    isError: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    var expanded by remember(initialExpanded) { mutableStateOf(initialExpanded) }
+    var expanded by rememberSaveable { mutableStateOf(initialExpanded) }
+    val description = stringResource(if (expanded) R.string.edit_expanded else R.string.edit_collapsed)
     val chevronRot by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
         animationSpec = tween(200),
@@ -296,15 +273,20 @@ fun ExpandableRowSection(
     Column(modifier = Modifier.fillMaxWidth()) {
         Surface(
             shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surfaceContainer,
+            color = if (isError) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainer,
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp))
-                .clickable { expanded = !expanded },
+                .semantics {
+                    stateDescription = description
+                    if (isError) error(title)
+                }
+                .clickable(role = Role.Button) { expanded = !expanded },
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
@@ -312,13 +294,13 @@ fun ExpandableRowSection(
                 Text(
                     text = title,
                     style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = if (isError) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f),
                 )
                 Icon(
                     imageVector = Icons.Rounded.ExpandMore,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = if (isError) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
                         .size(20.dp)
                         .graphicsLayer { rotationZ = chevronRot },
@@ -345,48 +327,16 @@ fun SettingSwitchRow(
     enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
-    // Single toggleable node with Role.Switch: TalkBack announces one control instead of a
-    // clickable row plus a separately focusable Switch.
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .toggleable(
-                value = checked,
-                enabled = enabled,
-                role = Role.Switch,
-                onValueChange = onCheckedChange,
-            )
-            .padding(vertical = 8.dp, horizontal = 4.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Switch(
-            checked = checked,
-            enabled = enabled,
-            onCheckedChange = null,
-        )
-    }
+    CgSwitchRow(title, subtitle, checked, enabled, onCheckedChange)
 }
 
 /** Tracks inputs whose current text is invalid so the save bar can block saving. */
-class InputValidityTracker {
-    val invalid = mutableStateMapOf<Any, String>()
-}
+class InputValidityTracker(
+    val invalid: Map<Int, String>,
+    val onInvalidChange: (Int, String?) -> Unit,
+)
 
-val LocalInputValidity = staticCompositionLocalOf<InputValidityTracker?> { null }
+val LocalInputValidity = compositionLocalOf<InputValidityTracker?> { null }
 
 /**
  * Numeric field that never rewrites what the user is typing. Valid in-range values are committed
@@ -395,45 +345,40 @@ val LocalInputValidity = staticCompositionLocalOf<InputValidityTracker?> { null 
  */
 @Composable
 fun NumberInputField(
-    label: String,
+    @StringRes field: Int,
     value: Long,
     onValueCommit: (Long) -> Unit,
     modifier: Modifier = Modifier,
     min: Long = 0L,
     max: Long = Long.MAX_VALUE,
 ) {
-    var text by remember { mutableStateOf(value.toString()) }
-    LaunchedEffect(value) {
-        if (text.toLongOrNull() != value) {
-            text = value.toString()
-        }
-    }
-    val parsed = text.toLongOrNull()
+    val tracker = LocalInputValidity.current
+    // Invalid text belongs to the draft, even if the LazyColumn recycles this field.
+    val invalid = tracker?.invalid?.get(field)
+    var localText by remember(field, value, invalid) { mutableStateOf(invalid ?: value.toString()) }
+    val text = invalid ?: localText
+    val parsed = text.takeIf { it.all(Char::isDigit) }?.toLongOrNull()
     val error = when {
         parsed == null -> stringResource(R.string.rd_err_number)
         parsed !in min..max -> stringResource(R.string.rd_err_range, min, max)
         else -> null
     }
-    val tracker = LocalInputValidity.current
-    val trackerKey = remember { Any() }
-    DisposableEffect(tracker, error, label) {
-        if (error != null) tracker?.invalid?.put(trackerKey, label) else tracker?.invalid?.remove(trackerKey)
-        onDispose { tracker?.invalid?.remove(trackerKey) }
-    }
 
     OutlinedTextField(
         value = text,
         onValueChange = { raw ->
-            val filtered = raw.filter { it.isDigit() }.take(12)
-            text = filtered
-            filtered.toLongOrNull()?.takeIf { it in min..max }?.let(onValueCommit)
+            // Keep invalid pasted text visible rather than silently saving the previous value.
+            if (raw.length > 32) return@OutlinedTextField
+            localText = raw
+            val valid = raw.takeIf { it.all(Char::isDigit) }?.toLongOrNull()?.takeIf { it in min..max }
+            tracker?.onInvalidChange(field, if (valid == null) raw else null)
+            if (valid != null) onValueCommit(valid)
         },
-        label = { Text(label) },
+        label = { Text(stringResource(field)) },
         isError = error != null,
         supportingText = {
             Text(
                 text = error ?: stringResource(R.string.rd_hint_range, min, max),
-                maxLines = 1,
             )
         },
         singleLine = true,
@@ -441,7 +386,7 @@ fun NumberInputField(
             keyboardType = KeyboardType.Number,
             imeAction = ImeAction.Done,
         ),
-        modifier = modifier,
+        modifier = modifier.semantics { if (error != null) this.error(error) },
     )
 }
 
@@ -456,23 +401,27 @@ fun ChipListEditor(
     onAdd: (String) -> Unit,
     onRemove: (String) -> Unit,
 ) {
-    var input by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
+    var input by rememberSaveable { mutableStateOf("") }
+    val focus = LocalFocusManager.current
     val duplicateMsg = stringResource(R.string.rd_err_duplicate)
     val numberMsg = stringResource(R.string.rd_err_number)
+    val fieldLabel = title.ifBlank { "UID" }
+    val clean = input.trim()
+    val error = when {
+        clean.isEmpty() -> null
+        numericOnly && (!clean.all(Char::isDigit) || clean.toIntOrNull() == null) -> numberMsg
+        clean in items -> duplicateMsg
+        else -> validator(clean)
+    }
+    val helper = error ?: if (clean.isNotEmpty()) stringResource(R.string.refine_pending_item) else null
 
     fun submit() {
-        val clean = input.trim()
-        if (clean.isEmpty()) return
-        error = when {
-            numericOnly && clean.toIntOrNull() == null -> numberMsg
-            clean in items -> duplicateMsg
-            else -> validator(clean)
-        }
-        if (error == null) {
+        if (error != null || clean != input.trim()) return
+        if (clean.isNotEmpty()) {
             onAdd(clean)
             input = ""
         }
+        focus.clearFocus()
     }
 
     Column(
@@ -499,26 +448,24 @@ fun ChipListEditor(
                     val removeLabel = stringResource(R.string.action_remove, display)
                     // Only the trailing × removes an entry; tapping the chip body is inert so a
                     // scroll / mis-tap can no longer silently delete a security rule.
-                    InputChip(
-                        selected = false,
-                        onClick = {},
-                        label = { Text(display) },
-                        trailingIcon = {
-                            Box(
-                                modifier = Modifier
-                                    .size(24.dp)
-                                    .clip(CircleShape)
-                                    .clickable(role = Role.Button, onClickLabel = removeLabel) { onRemove(item) },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = removeLabel,
-                                    modifier = Modifier.size(16.dp),
-                                )
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = display,
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            IconButton(onClick = { onRemove(item) }) {
+                                Icon(Icons.Rounded.Close, contentDescription = removeLabel, modifier = Modifier.size(18.dp))
                             }
-                        },
-                    )
+                        }
+                    }
                 }
             }
             Spacer(modifier = Modifier.height(6.dp))
@@ -530,26 +477,27 @@ fun ChipListEditor(
         ) {
             OutlinedTextField(
                 value = input,
-                onValueChange = { raw ->
-                    input = if (numericOnly) raw.filter { it.isDigit() } else raw
-                    error = null
-                },
+                onValueChange = { input = it },
                 placeholder = { Text(placeholder) },
                 singleLine = true,
                 isError = error != null,
-                supportingText = error?.let { msg -> { Text(msg) } },
+                supportingText = helper?.let { msg -> { Text(msg) } },
                 keyboardOptions = KeyboardOptions(
                     keyboardType = if (numericOnly) KeyboardType.Number else KeyboardType.Text,
                     imeAction = ImeAction.Done,
                 ),
                 keyboardActions = KeyboardActions(onDone = { submit() }),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).semantics {
+                    contentDescription = fieldLabel
+                    if (error != null) this.error(error)
+                },
             )
             FilledTonalIconButton(
                 onClick = { submit() },
-                modifier = Modifier.padding(top = 4.dp).pressScale(),
+                enabled = clean.isNotEmpty() && error == null,
+                modifier = Modifier.padding(top = 4.dp).pressScale(clean.isNotEmpty() && error == null),
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = stringResource(R.string.action_add))
+                Icon(Icons.Rounded.Add, contentDescription = "${stringResource(R.string.action_add)} $fieldLabel")
             }
         }
     }
@@ -569,13 +517,17 @@ fun ExportLogsBottomSheet(
     onDismiss: () -> Unit,
     onSaveToDevice: (ExportFormat) -> Unit,
     onShare: (ExportFormat) -> Unit,
+    fullAvailable: Boolean = true,
 ) {
-    var selectedFormat by remember { mutableStateOf(ExportFormat.FULL_ZIP) }
+    var selectedFormat by rememberSaveable(fullAvailable) {
+        mutableStateOf(if (fullAvailable) ExportFormat.FULL_ZIP else ExportFormat.FILTERED_JSONL)
+    }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    CgBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
         ) {
@@ -594,7 +546,7 @@ fun ExportLogsBottomSheet(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = stringResource(R.string.export_sheet_subtitle),
+                        text = stringResource(R.string.edit_export_note),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -603,45 +555,57 @@ fun ExportLogsBottomSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            ExportFormatOption(
-                title = stringResource(R.string.export_format_zip_title),
-                description = stringResource(R.string.export_format_zip_desc),
-                selected = selectedFormat == ExportFormat.FULL_ZIP,
-                onClick = { selectedFormat = ExportFormat.FULL_ZIP },
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-            ExportFormatOption(
-                title = stringResource(R.string.export_format_filtered_title),
-                description = stringResource(R.string.export_format_filtered_desc, filteredCount),
-                selected = selectedFormat == ExportFormat.FILTERED_JSONL,
-                onClick = { selectedFormat = ExportFormat.FILTERED_JSONL },
-            )
-
+            Column(Modifier.selectableGroup()) {
+                ExportFormatOption(
+                    title = stringResource(R.string.export_format_zip_title),
+                    description = stringResource(if (fullAvailable) R.string.export_format_zip_desc else R.string.export_root_required),
+                    selected = selectedFormat == ExportFormat.FULL_ZIP,
+                    enabled = fullAvailable,
+                    onClick = { selectedFormat = ExportFormat.FULL_ZIP },
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                ExportFormatOption(
+                    title = stringResource(R.string.export_format_filtered_title),
+                    description = if (filteredCount == 0) stringResource(R.string.export_no_matches)
+                    else stringResource(R.string.export_format_filtered_desc, filteredCount),
+                    selected = selectedFormat == ExportFormat.FILTERED_JSONL,
+                    onClick = { selectedFormat = ExportFormat.FILTERED_JSONL },
+                )
+            }
             Spacer(modifier = Modifier.height(18.dp))
             HorizontalDivider()
             Spacer(modifier = Modifier.height(14.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Button(
-                    onClick = { onSaveToDevice(selectedFormat) },
-                    enabled = !busy,
-                    modifier = Modifier.weight(1f).pressScale(!busy),
-                ) {
-                    Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.export_action_save))
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val stack = maxWidth < 320.dp * LocalDensity.current.fontScale
+                val enabled = !busy && when (selectedFormat) {
+                    ExportFormat.FULL_ZIP -> fullAvailable
+                    ExportFormat.FILTERED_JSONL -> filteredCount > 0
                 }
-                OutlinedButton(
-                    onClick = { onShare(selectedFormat) },
-                    enabled = !busy,
-                    modifier = Modifier.weight(1f).pressScale(!busy),
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    maxItemsInEachRow = if (stack) 1 else 2,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.export_action_share))
+                    Button(
+                        onClick = { onSaveToDevice(selectedFormat) },
+                        enabled = enabled,
+                        modifier = Modifier.weight(1f).pressScale(enabled),
+                    ) {
+                        Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.export_action_save))
+                    }
+                    OutlinedButton(
+                        onClick = { onShare(selectedFormat) },
+                        enabled = enabled,
+                        modifier = Modifier.weight(1f).pressScale(enabled),
+                    ) {
+                        Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.export_action_share))
+                    }
                 }
             }
         }
@@ -653,6 +617,7 @@ private fun ExportFormatOption(
     title: String,
     description: String,
     selected: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(14.dp)
@@ -666,13 +631,13 @@ private fun ExportFormatOption(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
-            .clickable(onClick = onClick),
+            .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick),
     ) {
         Row(
             modifier = Modifier.padding(12.dp),
             verticalAlignment = Alignment.Top,
         ) {
-            RadioButton(selected = selected, onClick = onClick)
+            RadioButton(selected = selected, enabled = enabled, onClick = null)
             Spacer(modifier = Modifier.width(6.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -694,20 +659,6 @@ private fun ExportFormatOption(
 // -------------------------------------------------------------------------------------------
 // Previews
 // -------------------------------------------------------------------------------------------
-
-@Preview(showBackground = true, name = "Pulsing Status Dot")
-@Composable
-fun PulsingStatusDotPreview() {
-    CredGuardTheme(dynamicColor = false) {
-        Row(
-            modifier = Modifier.padding(16.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            PulsingStatusDot(active = true)
-            PulsingStatusDot(active = false)
-        }
-    }
-}
 
 @Preview(showBackground = true, name = "Section Card & Switch Row")
 @Composable

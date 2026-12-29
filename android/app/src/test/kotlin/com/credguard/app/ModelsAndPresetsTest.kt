@@ -17,6 +17,14 @@ import org.junit.Test
 
 class ModelsAndPresetsTest {
     @Test
+    fun configDefaultsKeepLiteralDaemonPathPatternsAndExplicitShellOnlyDelivery() {
+        val config = CredGuardConfig.fromJson(JSONObject().put("notify_app_package", ""))
+        assertEquals(listOf("/data/local/tmp/", "/dev/", "/sdcard/", "/storage/", "memfd:"), config.suspiciousExecPrefixes)
+        assertEquals("", config.notifyAppPackage)
+        assertEquals(config, CredGuardConfig.fromJson(config.toJson()))
+    }
+
+    @Test
     fun configJsonRoundtripPreservesFields() {
         val original = CredGuardConfig(
             watchShellUid = false,

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cfg_preset_title">监控预设</string>
+    <string name="cfg_preset_help">选择预设会同时调整限流和轮询间隔。</string>
+    <string name="cfg_custom">当前为自定义配置。选择预设会覆盖监控、限流和轮询设置。</string>
+    <string name="cfg_balanced">监控应用和 Shell，过滤 ART 启动噪声，关闭增强模式。</string>
+    <string name="cfg_minimal">提权目标仅限 Root。关闭 kTLS 监控和系统调用采样，降低开销。</string>
+    <string name="cfg_strict">纳入系统服务，开启增强模式，采样全部 8 类系统调用。</string>
+    <string name="cfg_enhanced">开启全局系统调用退出跟踪、SELinux 轮询和上下文采集，增加开销和暴露风险。关闭时会重置跟踪和轮询设置。</string>
+    <string name="cfg_uid_help">Shell 和 System 由各自的开关控制。隔离应用还需在来源 UID 区间内。</string>
+    <string name="cfg_isolated_inactive">当前来源区间不含隔离应用，即使开启也不会监控。</string>
+    <string name="cfg_enhanced_locked">增强模式已启用此检测。关闭增强模式后可单独调整。</string>
+    <string name="cfg_exec_locked">请先开启异常特权执行审计。</string>
+    <string name="cfg_hardening_help">此项独立于草稿。开启时立即应用，关闭时仅移除开机标记。</string>
+    <string name="cfg_enable_hardening">开启加固</string>
+    <string name="cfg_disable_hardening">关闭开机加固</string>
+    <string name="cfg_enable_impact">CredGuard 会立即限制系统支持的 io_uring、userfaultfd 和 perf_event，并在开机时重新应用。部分应用可能无法正常工作。放弃草稿不会撤销此次更改。</string>
+    <string name="cfg_disable_impact">移除开机标记后，CredGuard 不再在开机时应用限制。当前内核参数保持不变，重启设备后会重新加载系统启动设置。</string>
+    <string name="cfg_uid_effect">放行应用后，所有用户下共享此应用 ID 的其他应用也会静默记录提权事件。</string>
+    <string name="cfg_fallback">使用 Shell 补发通知</string>
+    <string name="cfg_fallback_help">无法确认应用已发出通知，或包名为空时，改用 Shell 发送。</string>
+    <string name="cfg_package_label">接收应用包名</string>
+    <string name="cfg_invalid_package">接收应用的包名仅支持英文字母、数字、点和下划线。</string>
+    <string name="cfg_no_delivery">当前无法发出通知。请填写接收应用包名或开启 Shell 补发。</string>
+    <string name="cfg_events_help">仅通知选中的事件类型。取消最后一项会恢复全部类型，最低通知等级仍然生效。</string>
+    <string name="cfg_all_events">全部类型</string>
+    <string name="cfg_saved_wake">保存前，后台唤醒优化仍作用于 %1$s。</string>
+    <string name="cfg_settings_unavailable">无法打开系统通知设置。</string>
+    <string name="cfg_selinux_poll">SELinux 轮询（秒）</string>
+    <string name="cfg_selinux_auto">设为 0 时，增强模式每 5 秒轮询。普通模式仅在已启用 SELinux 钩子但挂载失败时每 10 秒轮询。</string>
+    <string name="cfg_apply_count">应用更改 (%1$d)</string>
+    <string name="cfg_search_app">应用、包名或 UID</string>
+</resources>

@@ -1,11 +1,12 @@
 package com.credguard.app.data
 
+import android.annotation.SuppressLint
 import androidx.annotation.StringRes
 import com.credguard.app.R
 import org.json.JSONArray
 import org.json.JSONObject
 
-enum class MainTab(val route: String, @StringRes val labelRes: Int) {
+enum class MainTab(val route: String, @param:StringRes val labelRes: Int) {
     OVERVIEW("overview", R.string.tab_overview),
     SCOPE("scope", R.string.tab_scope),
     POLICY("policy", R.string.tab_policy),
@@ -20,8 +21,8 @@ enum class PresetId {
 
 data class GranularityPreset(
     val id: PresetId,
-    @StringRes val labelRes: Int,
-    @StringRes val descriptionRes: Int,
+    @param:StringRes val labelRes: Int,
+    @param:StringRes val descriptionRes: Int,
 )
 
 val ALL_SYSCALLS = listOf(
@@ -80,6 +81,8 @@ val DEFAULT_PARENT_DAEMONS = listOf(
     "zygote64",
 )
 
+// Literal process-path patterns shared with module/config.toml, never used for Android file I/O.
+@SuppressLint("SdCardPath")
 val DEFAULT_SUSPICIOUS_PREFIXES = listOf(
     "/data/local/tmp/",
     "/dev/",
@@ -119,6 +122,8 @@ val GRANULARITY_PRESETS = listOf(
 
 data class CredGuardConfig(
     val watchShellUid: Boolean = true,
+    val watchUidEscalation: Boolean = true,
+    val suppressionEnabled: Boolean = true,
     val watchSystemUid: Boolean = false,
     val watchIsolatedUid: Boolean = true,
     val uidMin: Int = 10_000,
@@ -160,8 +165,21 @@ data class CredGuardConfig(
     val allowedEscalationComms: List<String> = emptyList(),
     val allowedSyscallComms: Map<String, List<String>> = emptyMap(),
 ) {
+    fun requiresReattach(previous: CredGuardConfig): Boolean = with(previous) {
+        val next = this@CredGuardConfig
+        uidMin != next.uidMin || uidMax != next.uidMax || targetUidMax != next.targetUidMax ||
+            watchShellUid != next.watchShellUid || watchSystemUid != next.watchSystemUid ||
+            watchIsolatedUid != next.watchIsolatedUid || emitUidRestoration != next.emitUidRestoration ||
+            watchCapAndSeccomp != next.watchCapAndSeccomp || watchModuleLoad != next.watchModuleLoad ||
+            watchSelinuxWrite != next.watchSelinuxWrite || watchKtls != next.watchKtls ||
+            (watchRawSysExit || enhancedMode) != (next.watchRawSysExit || next.enhancedMode) ||
+            watchedSyscalls.toSet() != next.watchedSyscalls.toSet()
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("watch_shell_uid", watchShellUid)
+        put("watch_uid_escalation", watchUidEscalation)
+        put("suppression_enabled", suppressionEnabled)
         put("watch_system_uid", watchSystemUid)
         put("watch_isolated_uid", watchIsolatedUid)
         put("uid_min", uidMin)
@@ -229,6 +247,8 @@ data class CredGuardConfig(
                 }
             }
             return CredGuardConfig(
+                watchUidEscalation = obj.optBoolean("watch_uid_escalation", true),
+                suppressionEnabled = obj.optBoolean("suppression_enabled", true),
                 watchShellUid = obj.optBoolean("watch_shell_uid", def.watchShellUid),
                 watchSystemUid = obj.optBoolean("watch_system_uid", def.watchSystemUid),
                 watchIsolatedUid = obj.optBoolean("watch_isolated_uid", def.watchIsolatedUid),
@@ -278,6 +298,7 @@ data class CredGuardConfig(
 fun applyPreset(cfg: CredGuardConfig, preset: PresetId): CredGuardConfig = when (preset) {
     PresetId.STRICT -> cfg.copy(
         watchShellUid = true,
+        watchUidEscalation = true,
         watchSystemUid = true,
         watchIsolatedUid = true,
         uidMin = 1_000,
@@ -299,6 +320,7 @@ fun applyPreset(cfg: CredGuardConfig, preset: PresetId): CredGuardConfig = when 
     )
     PresetId.BALANCED -> cfg.copy(
         watchShellUid = true,
+        watchUidEscalation = true,
         watchSystemUid = false,
         watchIsolatedUid = true,
         uidMin = 10_000,
@@ -321,6 +343,7 @@ fun applyPreset(cfg: CredGuardConfig, preset: PresetId): CredGuardConfig = when 
     )
     PresetId.MINIMAL -> cfg.copy(
         watchShellUid = true,
+        watchUidEscalation = true,
         watchSystemUid = false,
         watchIsolatedUid = true,
         uidMin = 10_000,
@@ -343,27 +366,9 @@ fun applyPreset(cfg: CredGuardConfig, preset: PresetId): CredGuardConfig = when 
     )
 }
 
-fun inferPreset(cfg: CredGuardConfig): PresetId? = when {
-    cfg.enhancedMode &&
-        cfg.watchSystemUid &&
-        cfg.uidMin == 1_000 &&
-        cfg.watchedSyscalls.size == ALL_SYSCALLS.size &&
-        !cfg.suppressArtStartupNoise -> PresetId.STRICT
-    !cfg.enhancedMode &&
-        !cfg.watchRawSysExit &&
-        !cfg.watchSystemUid &&
-        cfg.watchShellUid &&
-        cfg.uidMin == 10_000 &&
-        cfg.uidMax == 99_999 &&
-        cfg.watchedSyscalls.size == ALL_SYSCALLS.size &&
-        cfg.suppressArtStartupNoise -> PresetId.BALANCED
-    !cfg.enhancedMode &&
-        !cfg.watchRawSysExit &&
-        !cfg.watchSystemUid &&
-        cfg.watchedSyscalls.isEmpty() &&
-        cfg.targetUidMax == 0 -> PresetId.MINIMAL
-    else -> null
-}
+/** A selected preset must never overwrite a custom setting when tapped again. */
+fun inferPreset(cfg: CredGuardConfig): PresetId? =
+    PresetId.entries.firstOrNull { applyPreset(cfg, it) == cfg }
 
 data class AutoAllowEntry(
     val appId: Int,
@@ -423,7 +428,45 @@ data class InstalledAppItem(
     val isSystem: Boolean,
 )
 
+data class RootEnvironmentProfile(
+    val manager: String = "—",
+    val version: String = "",
+    val mount: String = "—",
+    val susfs: Boolean = false,
+    val apatch: Boolean = false,
+    val details: String = "",
+    val confirmedFamily: Boolean = false,
+) {
+    companion object {
+        fun parse(json: String): RootEnvironmentProfile = runCatching {
+            val obj = JSONObject(json)
+            RootEnvironmentProfile(
+                manager = obj.getString("manager"),
+                confirmedFamily = obj.optString("evidence").isNotBlank(),
+                version = obj.optStringOrNull("version").orEmpty(),
+                mount = obj.getString("mount"),
+                susfs = obj.optBoolean("susfs"),
+                apatch = obj.optBoolean("apatch"),
+                details = buildList {
+                    obj.optStringOrNull("package")?.let { add(it) }
+                    obj.optJSONArray("candidates")?.toStringList()?.forEach { if (it !in this) add(it) }
+                    obj.optJSONArray("apatch_files")?.toStringList()?.forEach { add("ap/$it") }
+                    if (obj.optBoolean("lite")) add("APatch Lite")
+                    if (obj.optBoolean("overlay")) add("OverlayFS")
+                    for ((key, label) in listOf("zygisk" to "Zygisk", "denylist" to "DenyList")) {
+                        if (!obj.isNull(key)) add("$label ${if (obj.getBoolean(key)) "✓" else "×"}")
+                    }
+                }.joinToString(" · "),
+            )
+        }.getOrDefault(RootEnvironmentProfile())
+    }
+}
+
 data class DaemonStatus(
+    val oem: OemProfile? = null,
+    val rootProfile: RootEnvironmentProfile = RootEnvironmentProfile(),
+    val offsetMode: String = "—",
+    val supportsHotReload: Boolean = false,
     val running: Boolean = false,
     val pid: Int? = null,
     val rssKb: Int? = null,

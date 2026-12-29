@@ -8,9 +8,9 @@
 
 > 名称含义：`Cred`（Linux 内核进程凭据 `struct cred`）+ `Guard`（哨兵守护），专注于检测内核态权限提升、容器/沙箱逃逸与提权后持久化篡改行为。
 
-当前版本：**`v0.4.0-beta.1 [D]` 多巴胺版 · Preview**（`versionCode = 7`）
+当前稳定版为 **[CredGuard v0.4.0 [E] Endorphin (Stable)](https://github.com/HoneyWhiteCloud/credguard/releases/tag/v0.4.0)**，版本码为 `4009000`。
 
-> 通道说明：`[D]` 对应 **多巴胺版 · Dopamine（Preview 预览通道）**，包含最新特性且基本可用，但仍处于预发布测试阶段；不建议直接用于主力环境，升级前请先备份 `/data/adb/credguard/config.toml` 与日志。
+> 从首个内啡肽稳定版开始，控制端和测试 APK 使用固定的正式签名。旧调试签名 APK 无法直接覆盖升级。请先导出日志并备份配置，再按 [升级说明](CHANGELOG.md) 操作。两个 APK 的签名证书 SHA-256 均为 `D3AC4065568B213C7121AED0EFBF013C2E3DB9718C01412CFD6F2D6FEF1845BA`。
 
 ---
 
@@ -57,11 +57,13 @@ flowchart LR
 ### 3. 原生 Android 控制端 App（`com.credguard.app`）
 
 - **Material 3 + Monet 动态取色**：自适应盾牌桌面图标（含 Android 13+ Monochrome 单色图标）、Android 12+ 原生开屏衔接动画、双通知通道（`credguard_critical` / `credguard_info`，点击通知直达日志页并自动去除冗余标题前缀）。
-- **四标签页完整管控**：
+- **精简与专家模式**。默认显示总览、防护和日志，在设置中打开专家模式后可使用以下四页。
   - **总览**：实时状态、RSS/OOM/cgroup/SELinux/探针数展示，启停重启、全链路测试通知、重建完整性基线、`免电池优化` 一键配置与最近高危告警。
   - **范围**：**严格 / 均衡 / 极简** 三档颗粒度预设、UID 范围与提权边界（`uid_min..uid_max`、`target_uid_max`）、全探针与 8 类高危 syscall 开关、可选攻击面 `sysctl` 收敛开关（`enable_hardening`）。
   - **策略**：通知等级/标签模式/冷却时间/包名/Shell 降级配置、限流与轮询周期、提权与系统调用白名单芯片编辑器。
   - **日志**：**事件 / 按应用 / 守护日志** 三段式视图；通过 `PackageManager` 解析 `UID → 真实应用名称、包名与图标`，支持按应用分组查看事件时间线、搜索过滤、复制 JSON 与一键将 UID 加入提权白名单。
+
+- **配置和外观**。保存前会提示仅保存、热重载或重新挂载。可通过系统文件选择器导出配置与外观，导入草稿后审核。设置中还提供设备诊断和厂商后台管理指引。
 
 ### 4. 独立无害测试靶机 App（`com.credguard.probe`）
 
@@ -96,15 +98,15 @@ credguard/
 ### 环境要求
 - Android 12+（`minSdk = 31`）、`arm64-v8a` 设备
 - 已使用 **Magisk / KernelSU / ReSukiSU / APatch** 获取 Root 权限
-- 内核支持 `CONFIG_BPF_SYSCALL=y`、`CONFIG_KPROBES=y`、`CONFIG_TRACEPOINTS=y`
+- 内核支持 eBPF RingBuf（上游 Linux 5.8 起，厂商可能回移）、`CONFIG_BPF_SYSCALL=y`、`CONFIG_KPROBES=y`、`CONFIG_TRACEPOINTS=y`
 
 ### 安装步骤
-1. 在 Root 管理器中刷入模块刷机包 `dist/credguard-v0.4.0-beta.1.zip` 并**重启手机**。
-2. 安装控制端 `dist/credguard-app-v0.4.0-beta.1-release.apk`。
+1. 在 Root 管理器中刷入模块刷机包 `dist/credguard-v0.4.0.zip` 并**重启手机**。
+2. 安装控制端 `dist/credguard-app-v0.4.0-release.apk`。
 3. 打开 **CredGuard** App：
    - 在 Root 管理器中为 `CredGuard` 授予 Root 权限；
    - 授予通知权限后，可点击 **「测试通知」** 验证从守护进程直达系统通知栏的完整链路。
-4. *(可选)* 安装 `dist/credguard-probe-v0.4.0-beta.1-release.apk`（**CredGuard 靶机**）验收普通 App（`uid >= 10000`）的高危行为捕获与「按应用」时间线归因，验收完毕可直接卸载。
+4. *(可选)* 安装 `dist/credguard-probe-v0.4.0-release.apk`（**CredGuard 靶机**）验收普通 App（`uid >= 10000`）的高危行为捕获与「按应用」时间线归因，验收完毕可直接卸载。
 
 ---
 
@@ -130,7 +132,7 @@ CARGO_TARGET_DIR=/tmp/credguard-target cargo test --workspace
 CARGO_TARGET_DIR=/tmp/credguard-build ./build.sh --build-probe
 ```
 
-产物位于 `dist/credguard-v0.4.0-beta.1.zip`（如开启 `--build-probe`，会同时产出 `android/probe/src/main/jniLibs/arm64-v8a/libprobe_bin.so`）。
+产物位于 `dist/credguard-v0.4.0.zip`（如开启 `--build-probe`，会同时产出 `android/probe/src/main/jniLibs/arm64-v8a/libprobe_bin.so`）。
 
 ### 2. 编译 Android 控制端与靶机 APK
 
@@ -182,7 +184,7 @@ Release 构建默认开启 R8 代码与资源收缩（未配置正式发布签�
 
 - **CI 门禁（`.github/workflows/ci.yml`）**：自动校验 LF 换行符、ShellCheck、Neuro-Channel 规范自测、`cargo fmt`/`clippy`/`test`、eBPF + `aarch64` 静态二进制 16KB 页对齐与剥离状态、Android 单元测试/Lint 及 `com.credguard.app` 零 `INTERNET` 权限安全门禁。
 - **正式发布（`.github/workflows/release.yml`）**：推送 `v*` 标签或手动触发（支持 `dry_run` 预检与通道选择）后，自动同步多端版本号与 `versionCode`、构建全套 4 件产物（模块 ZIP + 控制端 APK + 靶机 APK + `SHA256SUMS.txt`）、生成 GitHub SLSA Build Provenance 构建溯源证明，并在发布稳定版后通过 `.github/workflows/sync-update-json.yml` 自动签名提交更新 `update.json` 与 `CHANGELOG.md`。
-- **可选 APK 发布签名 Secrets**：在仓库 Secrets 中配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 即可自动启用正式签名（未配置时默认回退 debug 签名；可设置变量 `REQUIRE_RELEASE_KEYSTORE=1` 强制校验）。
+- **APK 发布签名**。在仓库 Secrets 中配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 。稳定版要求四项齐全，并在本仓库校验两个 APK 的正式签名证书。
 
 ---
 

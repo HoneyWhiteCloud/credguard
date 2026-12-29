@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="logs_uid_escalation">UID escalation</string>
+    <string name="logs_creds_escalation">Credential escalation</string>
+    <string name="logs_uid_restoration">UID restored</string>
+    <string name="logs_privileged_exec">Suspicious privileged execution</string>
+    <string name="logs_integrity_mismatch">File integrity mismatch</string>
+    <string name="logs_events">Events</string>
+    <string name="logs_search">Search logs</string>
+    <string name="logs_matches">Matches (%1$d/%2$d)</string>
+    <string name="logs_copy_daemon">Copy daemon log</string>
+    <string name="logs_copy_events">Copy matching events</string>
+    <string name="logs_clear_all">Clear all events</string>
+    <string name="logs_stale">Could not refresh. Showing previously loaded logs.</string>
+    <string name="logs_all_events">All events</string>
+    <string name="logs_info_warn">Info and warnings</string>
+    <string name="logs_loading">Reading logs…</string>
+    <string name="logs_none">No events recorded yet.</string>
+    <string name="logs_failed">Could not read logs. Pull down to retry.</string>
+    <string name="logs_view_app_events">View in Events</string>
+    <string name="logs_critical">Critical</string>
+    <string name="logs_warning">Warning</string>
+</resources>

@@ -9,7 +9,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.ui.graphics.luminance
+import com.credguard.app.ui.designsystem.LocalThemeTraits
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,8 +48,12 @@ import kotlinx.coroutines.launch
  */
 @Composable
 fun SplashOverlay(onFinished: () -> Unit) {
-    val isDark = isSystemInDarkTheme()
-    val bgColor = if (isDark) splashBgDark else splashBgLight
+    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val bgColor = when {
+        LocalThemeTraits.current.pureBlack -> Color.Black
+        isDark -> splashBgDark
+        else -> splashBgLight
+    }
     val iconSurfaceColor = if (isDark) Color(0xFF003B52) else Color(0xFF00506E)
 
     val iconScale = remember { Animatable(0.90f) }

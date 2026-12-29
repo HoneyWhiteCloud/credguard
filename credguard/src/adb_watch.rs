@@ -36,6 +36,8 @@ const MANAGED_TOP_SUBDIRS: &[&str] = &[
     "post-fs-data.d",
     "modules",
     "ksu",
+    "metamodule",
+    "magisk",
     "ap",
     "credguard",
 ];
@@ -332,7 +334,15 @@ fn is_persistence_file(filename: &str) -> bool {
 }
 
 fn is_config_file(filename: &str) -> bool {
-    matches!(filename, "module.prop" | "system.prop" | "config.toml")
+    matches!(
+        filename,
+        "module.prop"
+            | "system.prop"
+            | "config.toml"
+            | ".litemode_enable"
+            | ".overlay_enable"
+            | "modules.img"
+    )
 }
 
 fn is_trust_db_file(filename: &str) -> bool {

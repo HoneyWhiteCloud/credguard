@@ -191,6 +191,7 @@ jobs:
           for entry in \
             module.prop \
             config.toml \
+            action.sh \
             customize.sh \
             service.sh \
             uninstall.sh \
@@ -214,10 +215,11 @@ jobs:
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
-      - name: Prepare optional Android release signing keystore
+      - name: Prepare Android release signing keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           REQUIRE_KEYSTORE: ${{ vars.REQUIRE_RELEASE_KEYSTORE || '0' }}
+          CHANNEL: ${{ steps.meta.outputs.channel_code }}
           DRY_RUN: ${{ steps.meta.outputs.dry_run }}
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
@@ -227,8 +229,8 @@ jobs:
             echo "ANDROID_KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
             echo "Release keystore decoded to runner temp directory."
           else
-            if [ "$DRY_RUN" = "false" ] && [ "$REQUIRE_KEYSTORE" = "1" ]; then
-              echo "::error::REQUIRE_RELEASE_KEYSTORE=1 is enabled, but ANDROID_KEYSTORE_BASE64 secret is missing."
+            if [ "$CHANNEL" = "E" ] || { [ "$DRY_RUN" = "false" ] && [ "$REQUIRE_KEYSTORE" = "1" ]; }; then
+              echo "::error::This release requires ANDROID_KEYSTORE_BASE64."
               exit 1
             fi
             echo "::notice::ANDROID_KEYSTORE_BASE64 not configured; APKs will be signed with the Gradle debug keystore."
@@ -244,8 +246,16 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          if [ -n "${ANDROID_KEYSTORE_PATH:-}" ]; then
+            for name in ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+              if [ -z "${!name}" ]; then
+                echo "::error::Missing $name. Refusing to fall back to debug signing."
+                exit 1
+              fi
+            done
+          fi
           chmod +x ./gradlew
-          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease :probe:assembleRelease
+          ./gradlew --no-daemon --no-configuration-cache :app:testDebugUnitTest :app:assembleRelease :probe:assembleRelease
 
       - name: Clean up temporary Android keystore
         if: always()
@@ -266,6 +276,19 @@ jobs:
           PROBE_APK="android/probe/build/outputs/apk/release/probe-release.apk"
           [ -s "$APP_APK" ] || { echo "::error::Missing $APP_APK"; exit 1; }
           [ -s "$PROBE_APK" ] || { echo "::error::Missing $PROBE_APK"; exit 1; }
+
+          APKSIGNER="$(dirname "$AAPT2")/apksigner"
+          for apk in "$APP_APK" "$PROBE_APK"; do
+            report="$("$APKSIGNER" verify --verbose --print-certs "$apk")"
+            cert="$(awk '/^Signer #1 certificate SHA-256 digest:/ { print tolower($NF) }' <<<"$report")"
+            if [ "${{ steps.meta.outputs.channel_code }}" = E ] && [ "$GITHUB_REPOSITORY" = "HoneyWhiteCloud/credguard" ]; then
+              if [ "$cert" != "d3ac4065568b213c7121aed0efbf013c2e3db9718c01412cfd6f2d6fef1845ba" ]; then
+                echo "::error::Unexpected stable signing certificate for $apk"
+                exit 1
+              fi
+            fi
+            echo "$apk signing certificate SHA-256 $cert"
+          done
 
           PERMS="$("$AAPT2" dump permissions "$APP_APK")"
           if printf '%s\n' "$PERMS" | grep -q 'android.permission.INTERNET'; then
@@ -413,7 +436,7 @@ jobs:
           fi
 
           gh "${EDIT_ARGS[@]}"
-          gh release view "$RELEASE_TAG" --json url,tagName,name,isPrerelease,isLatest --jq '.'
+          gh release view "$RELEASE_TAG" --json url,tagName,name,isPrerelease --jq '.'
 
   # ============================================================================
   # Job 2: Sync update.json & CHANGELOG.md on main (Latest Stable Releases Only)

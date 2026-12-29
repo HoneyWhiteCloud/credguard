@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="export_no_matches">No events to export. Adjust the filters or refresh the logs.</string>
+    <string name="edit_expanded">Expanded</string>
+    <string name="edit_collapsed">Collapsed</string>
+    <string name="edit_undo_expired">The draft has changed. Your newer edits were kept.</string>
+    <string name="edit_unavailable">Configuration unavailable</string>
+    <string name="edit_unavailable_body">Check root access and the module before editing. Your draft will be kept.</string>
+    <string name="edit_invalid">Check your changes</string>
+    <string name="edit_discard_title">Discard all edits?</string>
+    <string name="edit_discard_body">This restores the last saved scope and policy settings.</string>
+    <string name="edit_short_save">Save</string>
+    <string name="edit_custom">Custom size</string>
+    <string name="edit_module_version">Module %1$s</string>
+    <string name="edit_export_note">Logs may contain app names, UIDs and file paths. Share only with trusted recipients.</string>
+    <string name="edit_languages_note">Changing language also restarts the daemon if its language changes.</string>
+    <string name="edit_copy_link">Copy link for %1$s</string>
+    <string name="edit_save_and_exit">Save &amp; exit</string>
+    <string name="export_no_picker">No file picker is available. Try sharing the file instead.</string>
+    <string name="export_root_required">Full diagnostics require root access.</string>
+    <string name="export_expired">Your selection expired. Check the filters and export again.</string>
+</resources>

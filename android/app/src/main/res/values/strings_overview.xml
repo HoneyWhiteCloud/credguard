@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="overview_checking">Checking daemon status…</string>
+    <string name="overview_failed">Status unavailable</string>
+    <string name="overview_failed_body">Could not load all monitoring data. Retry to check the current status.</string>
+    <string name="overview_running">Daemon running</string>
+    <string name="overview_no_probes">No probe attachments found in the daemon log.</string>
+    <string name="overview_probes">Probes on last run · %1$d</string>
+    <string name="overview_empty">No unsuppressed critical alerts in the loaded logs.</string>
+    <string name="overview_diagnostics">Diagnostics and maintenance</string>
+    <string name="overview_rebuild_note">Trust current files and restart the daemon.</string>
+    <string name="overview_wake">Allow background wake-ups for %1$s</string>
+    <string name="overview_wake_action">Allow wake-ups</string>
+</resources>

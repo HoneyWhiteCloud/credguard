@@ -5,11 +5,11 @@ plugins {
 val resolvedVersionCode = (findProperty("credguardVersionCode") as String?)
     ?.toIntOrNull()
     ?: System.getenv("CREDGUARD_VERSION_CODE")?.toIntOrNull()
-    ?: 7
+    ?: 4009000
 val resolvedVersionName = (findProperty("credguardVersionName") as String?)
     ?.takeIf { it.isNotBlank() }
     ?: System.getenv("CREDGUARD_VERSION_NAME")?.takeIf { it.isNotBlank() }
-    ?: "0.4.0-beta.1"
+    ?: "0.4.0"
 
 val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
 val keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
@@ -23,12 +23,12 @@ val hasReleaseSigning = keystorePath != null &&
 
 android {
     namespace = "com.credguard.probe"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.credguard.probe"
         minSdk = 31
-        targetSdk = 36
+        targetSdk = 37
         versionCode = resolvedVersionCode
         versionName = resolvedVersionName
     }

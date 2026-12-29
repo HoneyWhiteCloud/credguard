@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="export_no_matches">当前没有可导出的事件。请调整筛选条件或刷新日志。</string>
+    <string name="edit_expanded">已展开</string>
+    <string name="edit_collapsed">已收起</string>
+    <string name="edit_undo_expired">草稿已更新，已保留后续修改。</string>
+    <string name="edit_unavailable">暂时无法读取配置</string>
+    <string name="edit_unavailable_body">请检查 Root 授权和模块状态，读取配置后即可编辑。已有草稿会保留。</string>
+    <string name="edit_invalid">请检查未保存的输入</string>
+    <string name="edit_discard_title">放弃所有修改？</string>
+    <string name="edit_discard_body">范围和策略都将恢复为上次保存的配置。</string>
+    <string name="edit_short_save">保存</string>
+    <string name="edit_custom">自定义条数</string>
+    <string name="edit_module_version">模块 %1$s</string>
+    <string name="edit_export_note">日志可能包含应用名、UID 和文件路径。请仅分享给可信的接收方。</string>
+    <string name="edit_languages_note">若守护进程语言也随之更改，系统会重启守护进程。</string>
+    <string name="edit_copy_link">复制%1$s链接</string>
+    <string name="edit_save_and_exit">保存并退出</string>
+    <string name="export_no_picker">无法打开文件选择器，可尝试分享文件。</string>
+    <string name="export_root_required">完整诊断包需要 Root 权限。</string>
+    <string name="export_expired">选择的记录已失效，请确认筛选条件后重新导出。</string>
+</resources>

@@ -100,13 +100,15 @@ object AppInfoResolver {
             }
         }.getOrDefault(emptyList())
 
+        val packagesPerUid = apps.groupingBy { it.uid }.eachCount()
         val seenUids = HashSet<Int>()
         val items = ArrayList<InstalledAppItem>(apps.size + rootPackageHints.size)
         for (app in apps) {
             val uid = app.uid % AID_USER_OFFSET
             if (uid < 10_000 || !seenUids.add(uid)) continue
             val pkg = app.packageName
-            val label = runCatching { pm.getApplicationLabel(app).toString() }.getOrNull().orEmpty().ifBlank { pkg }
+            val primaryLabel = runCatching { pm.getApplicationLabel(app).toString() }.getOrNull().orEmpty().ifBlank { pkg }
+            val label = sharedUidLabel(context, primaryLabel, packagesPerUid.getValue(app.uid))
             val isSys = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
                 (app.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
             if (!iconCache.containsKey(uid)) {
@@ -163,11 +165,7 @@ object AppInfoResolver {
             val isSys = appInfo != null &&
                 ((appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
                     (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0)
-            val displayLabel = if (packages.size > 1) {
-                context.getString(R.string.app_label_multi_pkg, label, packages.size)
-            } else {
-                label
-            }
+            val displayLabel = sharedUidLabel(context, label, packages.size)
             return ResolvedAppInfo(uid, displayLabel, primaryPkg, isSystem = isSys)
         }
 
@@ -191,6 +189,12 @@ object AppInfoResolver {
             packageName = null,
             isSystem = appId < 10_000,
         )
+    }
+
+    private fun sharedUidLabel(context: Context, label: String, packageCount: Int): String {
+        if (packageCount <= 1) return label
+        val others = packageCount - 1
+        return context.resources.getQuantityString(R.plurals.app_label_multi_pkg, others, label, others)
     }
 
     private fun friendlyLabelForHiddenPackage(pm: PackageManager, pkg: String, uid: Int): String {

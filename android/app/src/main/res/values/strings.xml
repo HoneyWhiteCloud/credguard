@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name" translatable="false">CredGuard</string>
-    <string name="app_subtitle_fallback">%1$s · eBPF Privilege Sentinel</string>
 
     <!-- Navigation & Top Bar -->
     <string name="tab_overview">Overview</string>
@@ -13,22 +12,17 @@
     <string name="action_back">Back</string>
     <string name="action_apply">Apply</string>
     <string name="action_adjust">Adjust</string>
-    <string name="action_copy_link">Copy link</string>
     <string name="action_open_external">Open in browser</string>
     <string name="action_language">Language</string>
     <string name="lang_system">Follow system</string>
     <string name="lang_zh_cn" translatable="false">简体中文</string>
     <string name="lang_zh_tw" translatable="false">繁體中文</string>
     <string name="lang_en" translatable="false">English</string>
-    <string name="unsaved_changes_hint">Unsaved configuration changes</string>
     <string name="action_discard">Discard</string>
-    <string name="action_save_reload">Save &amp; Reload</string>
     <string name="action_undo">Undo</string>
     <string name="action_cancel">Cancel</string>
-    <string name="action_confirm">Confirm</string>
     <string name="action_add">Add</string>
     <string name="action_remove">Remove %1$s</string>
-    <string name="action_close">Close</string>
 
     <!-- Overview Screen -->
     <string name="banner_no_root_title">Root Access Not Granted</string>
@@ -39,17 +33,11 @@
     <string name="banner_no_notif_body">Allow CredGuard notifications to receive immediate real-time critical security alerts.</string>
     <string name="banner_no_notif_action">Enable</string>
     <string name="banner_battery_title">Exempt from Battery Optimization</string>
-    <string name="banner_battery_body">Adding CredGuard to the Doze whitelist prevents delayed wake-up broadcasts while keeping zero background persistence.</string>
-    <string name="banner_battery_action">Optimize</string>
 
-    <string name="hero_running">Kernel Probes Active</string>
     <string name="hero_stopped">Daemon Not Running</string>
-    <string name="hero_module_missing">Module not installed</string>
-    <string name="hero_probes_count">%1$d probes</string>
+    <string name="hero_probes_count">Probes · %1$d</string>
     <string name="hero_selinux_badge">SELinux: %1$s</string>
 
-    <string name="section_control_title">Daemon Control &amp; Diagnostics</string>
-    <string name="section_control_subtitle">Control the root daemon, verify alerts, or export diagnostics</string>
     <string name="btn_restart_daemon">Restart</string>
     <string name="btn_start_daemon">Start</string>
     <string name="btn_stop_daemon">Stop</string>
@@ -64,9 +52,9 @@
     <string name="metric_recorded_events">Recorded Events</string>
     <string name="metric_critical_alerts">Critical Alerts</string>
     <string name="metric_baseline_files">SHA-256 Baseline</string>
-    <string name="metric_baseline_value">%1$d files</string>
+    <string name="metric_baseline_value">Files · %1$d</string>
     <string name="metric_trusted_apps">Trusted Apps</string>
-    <string name="metric_trusted_value">%1$d auto + %2$d manual</string>
+    <string name="metric_trusted_value">Auto %1$d · Manual %2$d</string>
 
     <string name="section_env_title">Kernel &amp; Runtime Environment</string>
     <string name="env_sysctl_hardening">sysctl Hardening</string>
@@ -77,29 +65,19 @@
     <string name="env_no">No</string>
 
     <string name="section_recent_crit_title">Recent Critical Alerts</string>
-    <string name="section_recent_crit_empty_sub">No unallowed critical events</string>
-    <string name="section_recent_crit_count_sub">Latest %1$d critical alert(s)</string>
-    <string name="section_recent_crit_empty_body">No unallowed privilege escalation or kernel tampering alerts recorded on this device.</string>
     <string name="action_view_all">View All</string>
 
     <!-- Scope Screen -->
-    <string name="section_preset_title">Monitoring Granularity Preset</string>
-    <string name="section_preset_subtitle">Balance detection depth, overhead, and stealth</string>
     <string name="preset_balanced_label">Balanced (Recommended)</string>
     <string name="preset_balanced_desc">Tracks Apps / Shell / Isolated with event-driven probes, ART noise filtering, and low detection footprint (Enhanced Mode off).</string>
     <string name="preset_minimal_label">Core Escalation Only</string>
     <string name="preset_minimal_desc">Keeps only UID escalation, LKM, SELinux write hooks, and suspicious root exec with minimal battery overhead.</string>
     <string name="preset_strict_label">Strict Full Audit</string>
     <string name="preset_strict_desc">Enables Enhanced Mode, UID 1000 System tracking, all 8 syscall hooks, and active polling for maximum coverage.</string>
-    <string name="preset_custom_desc">Custom configuration active. Save &amp; Reload to apply changes.</string>
 
     <string name="section_enhanced_title">Enhanced Mode</string>
-    <string name="section_enhanced_subtitle">Optional deep kernel hooks with higher overhead &amp; detection exposure</string>
-    <string name="switch_enhanced_title">Enable Enhanced Mode</string>
-    <string name="switch_enhanced_desc">Enables global raw_syscalls:sys_exit DKOM checks, periodic /sys/fs/selinux/enforce polling, and full-event SELinux context sampling. Only enable if you accept higher overhead and environment-detection exposure risk.</string>
 
     <string name="section_uid_title">UID Scope &amp; Escalation Boundary</string>
-    <string name="section_uid_subtitle">Written to eBPF CONFIG map for in-kernel filtering</string>
     <string name="switch_watch_shell_title">Monitor ADB Shell (UID 2000)</string>
     <string name="switch_watch_shell_desc">Capture kTLS, splice, and escalation initiated from adb shell</string>
     <string name="switch_watch_system_title">Monitor System Services (UID 1000)</string>
@@ -107,9 +85,6 @@
     <string name="switch_watch_isolated_title">Monitor Isolated Sandboxes (90000–99999)</string>
     <string name="switch_watch_isolated_desc">Cover WebView and browser isolated renderer processes</string>
     <string name="label_uid_shortcuts">Source UID Range Presets</string>
-    <string name="uid_shortcut_regular_isolated">Apps + Isolated (10000–99999)</string>
-    <string name="uid_shortcut_regular_only">Regular Apps (10000–19999)</string>
-    <string name="uid_shortcut_with_system">Include System (1000–99999)</string>
     <string name="label_target_boundary">Escalation Target Boundary (target_uid_max)</string>
     <string name="target_root_only">Root Only (0)</string>
     <string name="target_system_shell">System/Shell (≤2000)</string>
@@ -117,7 +92,7 @@
     <string name="expand_custom_uid_bounds">Custom Numeric UID Bounds (%1$d–%2$d, target ≤%3$d)</string>
     <string name="input_uid_min">Start uid_min</string>
     <string name="input_uid_max">End uid_max</string>
-    <string name="input_target_uid_max">Custom target_uid_max (0–99999)</string>
+    <string name="input_target_uid_max">Target UID limit</string>
 
     <string name="section_probes_title">Kernel Probes &amp; Syscall Sampling</string>
     <string name="section_probes_subtitle">Toggle specific kernel detection channels</string>
@@ -142,23 +117,22 @@
     <string name="label_watched_syscalls">High-Risk Syscall Probes (%1$d/%2$d)</string>
 
     <string name="section_hardening_title">Active Attack Surface Hardening (sysctl)</string>
-    <string name="section_hardening_subtitle">Applies immediately and persists via /data/adb/credguard/enable_hardening</string>
     <string name="switch_hardening_title">Restrict io_uring, userfaultfd &amp; perf_event</string>
     <string name="switch_hardening_desc">Sets io_uring_disabled=2, unprivileged_userfaultfd=0, perf_event_paranoid=3</string>
 
     <!-- Policy Screen -->
     <string name="section_whitelist_title">Allowlist &amp; Auto-Allow</string>
-    <string name="section_whitelist_subtitle">Matched escalations remain in JSONL audit logs as suppressed=true without alert spam</string>
-    <string name="switch_auto_self_mgr_title">Auto-Allow CredGuard &amp; Root Managers</string>
-    <string name="switch_auto_self_mgr_desc">Automatically trusts CredGuard, standard Root managers, Magisk hidden requester, and KernelSU / ReSukiSU / BakaSU / SukiSU dynamic managers via APK v2 certificate &amp; runtime verification</string>
-    <string name="switch_auto_root_apps_title">Auto-Allow Root-Granted Apps</string>
-    <string name="switch_auto_root_apps_desc">Syncs apps already granted Root in KernelSU / ReSukiSU / BakaSU (.allowlist), Magisk (magisk.db), and APatch (package_config)</string>
+    <string name="section_whitelist_subtitle">Allowed escalations are logged with suppressed=true and do not trigger alerts.</string>
+    <string name="switch_auto_self_mgr_title">Trust CredGuard and root managers</string>
+    <string name="switch_auto_self_mgr_desc">Includes hidden Magisk managers and verified dynamic managers.</string>
+    <string name="switch_auto_root_apps_title">Trust apps with root access</string>
+    <string name="switch_auto_root_apps_desc">Sync grants from KernelSU, ReSukiSU, BakaSU, Magisk and APatch.</string>
     <string name="auto_allowed_preview_title">Auto-Recognized Trusted Apps (%1$d)</string>
     <string name="auto_allowed_empty">No auto-recognized apps reported yet. Tap Refresh to sync.</string>
     <string name="label_manual_uid_whitelist">Manual Allowed App UIDs (%1$d)</string>
     <string name="btn_pick_installed_app">Pick Installed App</string>
     <string name="placeholder_uid_input">Or enter UID (e.g. 10361)</string>
-    <string name="expand_advanced_whitelist">Advanced exe / comm / kTLS Allowlists (%1$d rules)</string>
+    <string name="expand_advanced_whitelist">Advanced rules (%1$d) · exe, comm, kTLS</string>
     <string name="label_allowed_exes">Allowed Escalation Executable Paths</string>
     <string name="label_allowed_comms">Allowed Escalation comm (spoofable, use cautiously)</string>
     <string name="placeholder_keep_empty">Prefer empty</string>
@@ -166,40 +140,34 @@
     <string name="placeholder_usually_empty">Usually empty</string>
 
     <string name="dialog_pick_app_title">Select Apps to Allowlist</string>
-    <string name="dialog_pick_app_search">Search app name, package, or UID…</string>
     <string name="dialog_pick_app_show_system">Show system apps</string>
     <string name="dialog_pick_app_empty">No matching installed apps found.</string>
 
     <string name="section_notify_title">Real-Time Alert Notifications</string>
-    <string name="section_notify_subtitle">Wakes CredGuard App natively; optional shell fallback when App is absent</string>
     <string name="switch_notify_enabled_title">Enable System Notifications</string>
     <string name="switch_notify_enabled_desc">Push status-bar alerts for unallowed security events</string>
-    <string name="switch_notify_fallback_title">Shell Fallback When App Unavailable</string>
-    <string name="switch_notify_fallback_desc">Falls back to com.android.shell only if target app is missing or disabled</string>
     <string name="btn_open_notif_settings">Notification Channels</string>
     <string name="btn_optimize_wake">Optimize Wake-Up</string>
-    <string name="input_notify_package">Target Notification App Package</string>
-    <string name="input_notify_package_help">Default com.credguard.app; leave blank to use shell only</string>
+    <string name="input_notify_package_help">Default is com.credguard.app. A blank package requires Shell fallback.</string>
     <string name="label_notify_min_severity">Minimum Alert Severity</string>
     <string name="chip_severity_critical">Critical Only</string>
     <string name="chip_severity_info">All Events (info+)</string>
     <string name="label_notify_tag_mode">Notification Grouping</string>
     <string name="chip_tag_per_event">Per Event Type</string>
     <string name="chip_tag_single">Single Slot (Replace)</string>
-    <string name="input_notify_cooldown">Per-Event Cooldown (seconds, 0 = none)</string>
+    <string name="input_notify_cooldown">Cooldown (s, 0 = none)</string>
     <string name="expand_notify_events">Filter Specific Alert Events (%1$s)</string>
     <string name="notify_events_all_summary">All matching events</string>
-    <string name="notify_events_count_summary">%1$d selected</string>
+    <string name="notify_events_count_summary">Selected (%1$d)</string>
 
     <string name="section_limits_title">Rate Limiting, Polling &amp; Integrity</string>
     <string name="section_limits_subtitle">Tune deduplication, log capacity, and integrity rules</string>
     <string name="switch_rate_limit_group_title">Group Rate Limit by (Event, UID, comm)</string>
     <string name="switch_rate_limit_group_desc">Coalesce repeated short-lived child syscall noise in one window</string>
     <string name="input_rate_limit_secs">Rate Window (s)</string>
-    <string name="input_selinux_poll_secs">SELinux Poll (s, 0=off)</string>
     <string name="input_integrity_poll_secs">Integrity Poll (s)</string>
     <string name="input_max_log_mb">Log Rotate (MiB)</string>
-    <string name="expand_advanced_rules">Integrity &amp; Privileged-Exec Rules (%1$d files · %2$d daemons · %3$d prefixes)</string>
+    <string name="expand_advanced_rules">Advanced rules · Files %1$d · Daemons %2$d · Prefixes %3$d</string>
     <string name="label_integrity_files">SHA-256 Read-Only Integrity Targets</string>
     <string name="label_parent_daemons">Daemons Disallowed from Spawning sh</string>
     <string name="label_suspicious_prefixes">Suspicious uid=0 Exec Path Prefixes</string>
@@ -216,29 +184,24 @@
     <string name="search_logs_placeholder">Search app, package, process, UID, path…</string>
     <string name="action_clear_search">Clear search</string>
     <string name="action_export">Export</string>
-    <string name="action_copy">Copy</string>
-    <string name="action_clear">Clear</string>
-    <string name="logs_empty">No matching event records.</string>
-    <string name="logs_buffer_cap_banner">Showing latest %1$d of %2$d events (buffer cap: %3$d). Tap to expand in Settings.</string>
-    <string name="logs_buffer_cap_simple">Event buffer cap reached (%1$d records). Tap to expand in Settings.</string>
+    <string name="logs_buffer_cap_banner">Latest events (%1$d/%2$d) · Limit %3$d. Tap to change the limit.</string>
+    <string name="logs_buffer_cap_simple">Event limit reached (%1$d). Tap to change it.</string>
     <string name="daemon_log_empty">daemon.log is empty</string>
-    <string name="badge_critical_count">%1$d crit</string>
+    <string name="badge_critical_count">Critical · %1$d</string>
     <string name="badge_suppressed">Allowed</string>
-    <string name="badge_repeats">+%1$d merged</string>
-    <string name="timeline_truncated">Showing latest 25 of %1$d events</string>
+    <string name="badge_repeats">Merged · %1$d</string>
+    <string name="timeline_truncated">Latest events (25/%1$d)</string>
     <string name="btn_allow_uid_now">Allow UID %1$d</string>
     <string name="btn_copy_json">Copy JSON</string>
-    <string name="dialog_clear_events_title">Clear Event Logs</string>
-    <string name="dialog_clear_events_body">Clear /data/adb/credguard/events.jsonl and its rotated backup events.jsonl.1?</string>
+    <string name="dialog_clear_events_title">Clear event logs?</string>
     <string name="dialog_clear_events_confirm">Clear Logs</string>
 
     <!-- Export Bottom Sheet -->
-    <string name="export_sheet_title">Export Detailed Logs</string>
-    <string name="export_sheet_subtitle">Purely local export — no internet or storage permissions required</string>
-    <string name="export_format_zip_title">Full Diagnostic Archive (.zip)</string>
-    <string name="export_format_zip_desc">Includes summary.txt (device/kernel/SELinux/probes + UID-to-App map), full events.jsonl (+ .1), daemon.log, config.toml &amp; baseline.json</string>
-    <string name="export_format_filtered_title">Filtered Events Only (.jsonl)</string>
-    <string name="export_format_filtered_desc">Exports %1$d currently visible event record(s) with current search &amp; filters</string>
+    <string name="export_sheet_title">Export logs</string>
+    <string name="export_format_zip_title">Full diagnostics (.zip)</string>
+    <string name="export_format_zip_desc">Device and app details, all available logs, configuration and integrity baseline. Filters do not apply.</string>
+    <string name="export_format_filtered_title">Filtered events (.jsonl)</string>
+    <string name="export_format_filtered_desc">Events matching your search and filters · %1$d</string>
     <string name="export_action_save">Save to File</string>
     <string name="export_action_share">Share</string>
     <string name="export_share_chooser">Share CredGuard Logs</string>
@@ -258,7 +221,10 @@
     <string name="app_label_android_system">Android System</string>
     <string name="app_label_adb_shell">ADB Shell</string>
     <string name="app_label_isolated">Isolated Sandbox (%1$d)</string>
-    <string name="app_label_multi_pkg">%1$s &amp; %2$d more</string>
+    <plurals name="app_label_multi_pkg">
+        <item quantity="one">%1$s and %2$d other app</item>
+        <item quantity="other">%1$s and %2$d other apps</item>
+    </plurals>
     <string name="app_label_sys_service">System Service (%1$d)</string>
     <string name="app_label_unknown_app">Unknown App (%1$d)</string>
     <string name="app_label_system_event">System Event</string>
@@ -285,7 +251,6 @@
     <string name="notif_body_test">Real-time critical alert notifications are working properly.</string>
 
     <!-- ViewModel Status & Snackbar Messages -->
-    <string name="msg_no_root">Root access not granted. Authorize CredGuard in your Root manager.</string>
     <string name="msg_refresh_failed">Refresh failed: %1$s</string>
     <string name="msg_logs_refresh_failed">Log refresh failed: %1$s</string>
     <string name="msg_draft_discarded">Reverted to saved configuration</string>
@@ -294,7 +259,7 @@
     <string name="msg_uid_already_allowed">UID %1$d is already in the allowlist</string>
     <string name="msg_allowing_uid">Adding UID %1$d to allowlist and reloading…</string>
     <string name="msg_uid_allowed_now">Allowlisted %1$s (UID %2$d)</string>
-    <string name="msg_uid_allow_reverted">Removed UID %1$d from allowlist</string>
+    <string name="msg_uid_allow_reverted">Removed the allowlist entry for UID %1$d</string>
     <string name="msg_starting_daemon">Starting/restarting CredGuard daemon…</string>
     <string name="msg_daemon_started">Daemon started (PID %1$d)</string>
     <string name="msg_daemon_not_detected">Running daemon process not detected</string>
@@ -303,7 +268,7 @@
     <string name="msg_testing_notify">Triggering end-to-end test notification…</string>
     <string name="msg_test_notify_result">Test notification: %1$s</string>
     <string name="msg_rebuilding_baseline">Rebuilding SHA-256 baseline and reloading…</string>
-    <string name="msg_baseline_rebuilt">Baseline rebuilt (%1$d files)</string>
+    <string name="msg_baseline_rebuilt">Baseline rebuilt · Files checked %1$d</string>
     <string name="msg_optimizing_wake">Configuring Doze / background wake whitelist…</string>
     <string name="msg_wake_whitelisted">Added to battery optimization &amp; wake whitelist</string>
     <string name="msg_wake_appops_applied">Applied AppOps &amp; active standby bucket</string>
@@ -319,36 +284,33 @@
     <string name="msg_export_failed">Export failed: %1$s</string>
     <string name="msg_operation_failed">Operation failed</string>
     <string name="msg_pruning_history">Pruning allowlisted historical records…</string>
-    <string name="msg_history_pruned">Cleaned %1$d allowlisted historical record(s)</string>
-    <string name="msg_no_browser_copied">No browser found; link copied to clipboard</string>
+    <string name="msg_history_pruned">History cleared · Records removed %1$d</string>
+    <string name="msg_no_browser_copied">Could not open the link. Copied it to the clipboard.</string>
 
     <!-- Settings Screen -->
     <string name="settings_title">Settings</string>
     <string name="settings_section_logs_title">Logs &amp; Event Buffer</string>
-    <string name="settings_section_logs_subtitle">Control how many events and daemon log lines the app loads into memory</string>
+    <string name="settings_section_logs_subtitle">Choose how much history to load. Larger buffers use more memory.</string>
     <string name="settings_buffer_label">Event Log Buffer Size</string>
-    <string name="settings_buffer_status">Loaded %1$d / %2$d records (on disk: %3$d)</string>
-    <string name="settings_buffer_custom_label">Custom buffer size (%1$d–%2$d)</string>
-    <string name="settings_buffer_hint">Reads across rotated events.jsonl.1 and events.jsonl; larger buffers use slightly more memory.</string>
+    <string name="settings_buffer_status">Loaded %1$d/%2$d · Current log %3$d</string>
+    <string name="settings_buffer_hint">Reads the newest entries across events.jsonl and events.jsonl.1.</string>
     <string name="settings_daemon_lines_label">Daemon Log Tail Lines</string>
     <string name="settings_default_hide_suppressed_title">Hide Allowed Events by Default</string>
     <string name="settings_default_hide_suppressed_desc">Hide allowlisted records automatically when opening the Logs tab</string>
     <string name="settings_reconcile_history_title">Retroactive Allowlist Reconciliation</string>
     <string name="settings_reconcile_history_desc">Downgrade legacy pre-upgrade alerts from apps that are now trusted in the allowlist</string>
-    <string name="settings_btn_prune_history">Prune Allowlisted History on Disk</string>
-    <string name="settings_prune_history_hint">Removes old suppressed or currently-allowlisted records from events.jsonl while keeping unallowed critical alerts intact.</string>
+    <string name="settings_btn_prune_history">Delete allowed history</string>
+    <string name="settings_prune_history_hint">Deletes records from current and rotated logs, including past alerts that match the saved allowlist.</string>
     <string name="settings_section_appearance_title">Appearance &amp; Behavior</string>
-    <string name="settings_section_appearance_subtitle">Language preference, launch transition, and foreground refresh</string>
     <string name="settings_splash_anim_title">Icon Launch Animation</string>
     <string name="settings_splash_anim_desc">Play the brief shield check launch transition when opening CredGuard</string>
     <string name="settings_auto_refresh_title">Auto-Refresh Logs on Resume</string>
     <string name="settings_auto_refresh_desc">Automatically reload recent events when returning to CredGuard</string>
     <string name="settings_section_about_title">Project &amp; Open Source</string>
     <string name="settings_section_about_subtitle">Repository, releases, contributors, and privacy pledge</string>
-    <string name="settings_about_card_desc">GitHub · Contributors · GPL-3.0</string>
 
     <!-- Project & Contributors Screen -->
-    <string name="project_about_title">Project &amp; Contributors</string>
+    <string name="project_about_title">About CredGuard</string>
     <string name="project_tagline">Zero-BTF eBPF privilege escalation, kernel module, SELinux, and integrity sentinel for Android.</string>
     <string name="project_badge_ebpf" translatable="false">Zero-BTF eBPF</string>
     <string name="project_badge_zero_net">0 Network Permissions</string>
@@ -362,7 +324,6 @@
     <string name="project_section_contributors_title">Maintainers &amp; Contributors</string>
     <string name="project_section_contributors_subtitle">People and open-source communities powering CredGuard</string>
     <string name="project_maintainer_name" translatable="false">HoneyWhiteCloud</string>
-    <string name="project_maintainer_handle" translatable="false">@HoneyWhiteCloud</string>
     <string name="project_role_creator_maintainer">Project Creator &amp; Lead Maintainer</string>
     <string name="project_contributors_all_title">All Contributors on GitHub</string>
     <string name="project_contributors_all_desc">View commit history and contributor graph</string>

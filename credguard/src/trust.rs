@@ -27,12 +27,13 @@ const SESSION_TTL: Duration = Duration::from_secs(600);
 const SESSION_MAX_ENTRIES: usize = 2048;
 
 /// Built-in well-known Root Manager package names.
-const KNOWN_MANAGER_PACKAGES: &[&str] = &[
+pub(crate) const KNOWN_MANAGER_PACKAGES: &[&str] = &[
     "me.weishu.kernelsu",
     "me.weishu.kernelsu.next",
     "org.bakasu.bakasu",
     "com.resukisu.resukisu",
     "com.sukisu.ultra",
+    "com.sukisu.nova",
     "com.sukisu.manager",
     "shirkneko.zako.sukisu",
     "irk.stary.sukisu",
@@ -50,38 +51,46 @@ const KNOWN_MANAGER_PACKAGES: &[&str] = &[
 ];
 
 /// Built-in official KSU/ReSukiSU/BakaSU/SukiSU/SakiSU/RKSU/MKSU/KSU-Next APK v2 cert keys.
-const BUILTIN_MANAGER_SIGNATURES: &[(u32, &str)] = &[
+pub(crate) const BUILTIN_MANAGER_SIGNATURES: &[(u32, &str, &str)] = &[
     (
         0x0377,
         "d3469712b6214462764a1d8d3e5cbe1d6819a0b629791b9f4101867821f1df64",
+        "BakaSU",
     ), // Baka-SU/BakaSU & ReSukiSU
     (
         0x033b,
         "c371061b19d8c7d7d6133c6a9bafe198fa944e50c1b31c9d8daa8d7f1fc2d2d6",
+        "KernelSU",
     ), // tiann/KernelSU
     (
         0x0375,
         "484fcba6e6c43b1fb09700633bf2fb4758f13cb0b2f4457b80d075084b26c588",
+        "KOWSU",
     ), // KOWX712/KernelSU
     (
         0x035c,
         "947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef",
+        "SukiSU-Ultra",
     ), // SukiSU-Ultra
     (
         0x0310,
         "f5391718452b269336a4cf0077b2fc4f9ae91253f061126a2708d5017134287c",
+        "SakiSU",
     ), // XingChenRS/SakiSU
     (
         0x0396,
         "f415f4ed9435427e1fdf7f1fccd4dbc07b3d6b8751e4dbcec6f19671f427870b",
+        "RKSU",
     ), // rsuntk/KernelSU (RKSU)
     (
         0x0180,
         "7e0c6d7278a3bb8e364e0fcba95afaf3666cf5ff3c245a3b63c8833bd0445cc4",
+        "MKSU",
     ), // 5ec1cff/KernelSU (MKSU)
     (
         0x03e6,
         "79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7",
+        "KernelSU-Next",
     ), // KernelSU-Next
 ];
 
@@ -460,7 +469,7 @@ impl TrustedRegistry {
                 }
             }
 
-            for &(size, sha256) in BUILTIN_MANAGER_SIGNATURES {
+            for &(size, sha256, _) in BUILTIN_MANAGER_SIGNATURES {
                 self.manager_cert_keys.push(CertKey {
                     size: Some(size),
                     sha256: sha256.to_string(),
@@ -620,9 +629,16 @@ impl TrustedRegistry {
         let requester = query_magisk_sqlite(
             &self.paths.magisk_bin,
             "SELECT value FROM settings WHERE key='requester'",
-        )
-        .into_iter()
-        .find_map(|line| {
+        );
+        let requester = if requester.is_empty() {
+            query_magisk_sqlite(
+                &self.paths.magisk_bin,
+                "SELECT value FROM strings WHERE key='requester'",
+            )
+        } else {
+            requester
+        };
+        let requester = requester.into_iter().find_map(|line| {
             let val = line.split('=').next_back()?.trim();
             if let Ok(uid) = val.parse::<u32>() {
                 Some(uid)
@@ -728,6 +744,13 @@ impl AllowedSessionTracker {
             allowed_exes.iter().any(|p| p == path)
         };
 
+        // Never infer APatch authorization from comm, a SuperCall or a KPM alone.
+        // The exact configured apd executable must belong to this process or its parent.
+        let apd = "/data/adb/ap/bin/apd";
+        if (exe == Some(apd) || parent_exe == Some(apd)) && allowed_exes.iter().any(|p| p == apd) {
+            self.mark_allowed(pid, "apatch_session", now);
+            return Some("apatch_session");
+        }
         if is_trusted_exe(exe) || is_trusted_exe(parent_exe) {
             self.mark_allowed(pid, "trusted_session", now);
             return Some("trusted_session");
@@ -984,16 +1007,16 @@ pub fn parse_apatch_package_config(
         if allow != "1" {
             continue;
         }
-        if let Ok(uid) = cols[3].trim().parse::<u32>() {
-            let app_id = uid % AID_USER_OFFSET;
-            if seen.insert(app_id) {
-                out.push((app_id, (!pkg.is_empty()).then(|| pkg.to_string())));
-            }
+        // An obsolete CSV row must not authorize a different app after UID reuse.
+        let Ok(uid) = cols[3].trim().parse::<u32>() else {
+            continue;
+        };
+        let app_id = uid % AID_USER_OFFSET;
+        if !pkg_to_appid.is_empty() && pkg_to_appid.get(pkg) != Some(&app_id) {
+            continue;
         }
-        if let Some(&live_id) = pkg_to_appid.get(pkg) {
-            if seen.insert(live_id) {
-                out.push((live_id, Some(pkg.to_string())));
-            }
+        if seen.insert(app_id) {
+            out.push((app_id, (!pkg.is_empty()).then(|| pkg.to_string())));
         }
     }
     out
@@ -1118,7 +1141,7 @@ fn parse_first_signer_cert(file: &mut File, start: u64, end: u64) -> Option<(u32
     Some((cert_len, hex_lower(&digest)))
 }
 
-fn index_data_app_apks(data_app_dir: &Path) -> HashMap<String, PathBuf> {
+pub(crate) fn index_data_app_apks(data_app_dir: &Path) -> HashMap<String, PathBuf> {
     let mut map = HashMap::new();
     let Ok(level1) = fs::read_dir(data_app_dir) else {
         return map;
@@ -1185,7 +1208,7 @@ fn pkg_from_app_dirname(name: &str) -> Option<&str> {
     }
 }
 
-fn query_magisk_sqlite(magisk_bin: &Path, sql: &str) -> Vec<String> {
+pub(crate) fn query_magisk_sqlite(magisk_bin: &Path, sql: &str) -> Vec<String> {
     match Command::new(magisk_bin).args(["--sqlite", sql]).output() {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
             .lines()
@@ -1409,8 +1432,28 @@ mod tests {
         let apatch_csv = "pkg,exclude,allow,uid,to_uid,sctx\n\
                           bin.mt.plus,0,1,10220,0,u:r:magisk:s0\n\
                           com.untrusted,1,0,10999,0,u:r:untrusted_app:s0\n";
+        assert!(parse_apatch_package_config("bin.mt.plus,0,1,10355,0", &pkg_map).is_empty());
         let ap_parsed = parse_apatch_package_config(apatch_csv, &pkg_map);
         assert_eq!(ap_parsed, vec![(10_220, Some("bin.mt.plus".to_string()))]);
+    }
+
+    #[test]
+    fn apatch_lineage_requires_configured_exact_exe() {
+        let mut s = AllowedSessionTracker::with_daemon_pid(987, None);
+        let now = Instant::now();
+        let apd = "/data/adb/ap/bin/apd";
+        assert_eq!(
+            s.check_and_propagate_exec(90, Some(89), None, Some(apd), &[], now),
+            None
+        );
+        assert_eq!(
+            s.check_and_propagate_exec(90, Some(89), None, Some("apd"), &[apd.into()], now),
+            None
+        );
+        assert_eq!(
+            s.check_and_propagate_exec(90, Some(89), None, Some(apd), &[apd.into()], now),
+            Some("apatch_session")
+        );
     }
 
     #[test]

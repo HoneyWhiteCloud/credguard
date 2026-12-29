@@ -32,6 +32,23 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import com.credguard.app.ui.components.SectionCard
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -40,7 +57,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import com.credguard.app.ui.SaveAction
+import com.credguard.app.ui.components.DeviceGuide
+import com.credguard.app.ui.designsystem.CgScaffold
+import com.credguard.app.ui.designsystem.CgTopBar
+import com.credguard.app.ui.designsystem.CgFloatingNavBar
+import com.credguard.app.ui.designsystem.PredictivePane
+import com.credguard.app.ui.designsystem.topBarTitleStyle
+import com.credguard.app.data.RootShell
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
@@ -58,19 +85,15 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -84,10 +107,11 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.edit
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.credguard.app.data.AppInfoResolver
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.credguard.app.data.MainTab
-import com.credguard.app.notify.NotificationHelper
-import com.credguard.app.ui.ConfirmRequest
+import com.credguard.app.ui.rememberFilteredEvents
+import com.credguard.app.ui.CredGuardUiState
 import com.credguard.app.ui.CredGuardViewModel
 import com.credguard.app.ui.ExportFormat
 import com.credguard.app.ui.components.BusyStatusBar
@@ -120,6 +144,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val viewModel: CredGuardViewModel by viewModels()
+    private var notificationNavigation by mutableIntStateOf(0)
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(LocaleHelper.wrapContext(newBase))
@@ -136,15 +161,39 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
             val snackbarHostState = remember { SnackbarHostState() }
-            var pendingExportFormat by remember { mutableStateOf(ExportFormat.FULL_ZIP) }
-            val currentLanguage = remember { LocaleHelper.getSelectedLanguage(this@MainActivity) }
-            val inputValidity = remember { InputValidityTracker() }
-
-            // Per-tab scroll state survives tab switches (AnimatedContent recreates the lists).
-            val overviewList = rememberLazyListState()
-            val scopeList = rememberLazyListState()
-            val policyList = rememberLazyListState()
-            val logsList = rememberLazyListState()
+            var currentLanguage by remember { mutableStateOf(LocaleHelper.getSelectedLanguage(this@MainActivity)) }
+            val inputValidity = remember(state.invalidNumbers) {
+                InputValidityTracker(state.invalidNumbers, viewModel::setInvalidNumber)
+            }
+            val issue = when {
+                !state.configReady -> stringResource(R.string.edit_unavailable)
+                state.invalidNumbers.isNotEmpty() -> stringResource(
+                    R.string.rd_err_fields_invalid,
+                    stringResource(state.invalidNumbers.keys.first()),
+                )
+                else -> state.validationIssues.firstOrNull()?.let {
+                    stringResource(it.messageRes, *it.args.toTypedArray())
+                }
+            }
+            val busy = state.busyMessage != null || state.loading
+            val focus = LocalFocusManager.current
+            val tabs = rememberSaveableStateHolder()
+            val lists = MainTab.entries.associateWith { rememberLazyListState() }
+            val traits = state.appPrefs.appearance
+            var diagnostics by rememberSaveable { mutableStateOf(false) }
+            var mergeImport by rememberSaveable { mutableStateOf(false) }
+            val backupLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.CreateDocument("application/zip"),
+            ) { uri -> uri?.let(viewModel::exportBackup) }
+            val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                if (uri != null) viewModel.importBackup(uri, mergeImport)
+            }
+            LaunchedEffect(state.showSettings) { if (!state.showSettings) diagnostics = false }
+            var confirmDiscard by rememberSaveable(notificationNavigation) { mutableStateOf(false) }
+            LaunchedEffect(state.selectedTab, state.showSettings) { focus.clearFocus() }
+            LaunchedEffect(state.exitAfterSave) {
+                if (state.exitAfterSave) finish()
+            }
 
             val notifLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestPermission(),
@@ -155,19 +204,25 @@ class MainActivity : ComponentActivity() {
             val createZipLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.CreateDocument("application/zip"),
             ) { uri ->
-                if (uri != null) viewModel.exportToUri(uri, ExportFormat.FULL_ZIP)
+                viewModel.completeExport(uri, ExportFormat.FULL_ZIP)
             }
 
             val createJsonlLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.CreateDocument("application/x-ndjson"),
             ) { uri ->
-                if (uri != null) viewModel.exportToUri(uri, ExportFormat.FILTERED_JSONL)
+                viewModel.completeExport(uri, ExportFormat.FILTERED_JSONL)
             }
 
-            // Ask for the notification permission automatically only once; afterwards the
-            // banner / env pill decides between the system prompt and the settings page.
-            LaunchedEffect(state.showSplash) {
-                if (!state.showSplash && !notificationPermissionAsked() && canRequestNotificationPermission()) {
+            LaunchedEffect(viewModel) {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                    viewModel.shares.collect { (file, mimeType) -> shareExportFile(file, mimeType) }
+                }
+            }
+
+            // Do not compete with the root manager prompt on first launch.
+            LaunchedEffect(state.showSplash, state.loading, state.rootGranted) {
+                if (!state.showSplash && !state.loading && state.rootGranted == true &&
+                    !notificationPermissionAsked() && canRequestNotificationPermission()) {
                     markNotificationPermissionAsked()
                     notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
@@ -185,279 +240,282 @@ class MainActivity : ComponentActivity() {
             // Back: non-overview tab -> overview; unsaved draft -> confirm instead of exiting.
             BackHandler(
                 enabled = !state.showSettings && !state.showSplash &&
-                    (state.selectedTab != MainTab.OVERVIEW || state.isDirty),
+                    (state.selectedTab != MainTab.OVERVIEW || state.hasEdits),
             ) {
                 if (state.selectedTab != MainTab.OVERVIEW) {
                     viewModel.selectTab(MainTab.OVERVIEW)
                 } else {
-                    viewModel.requestLeaveIfDirty()
+                    if (state.busyMessage == null) viewModel.requestLeaveIfDirty()
                 }
             }
 
-            CredGuardTheme {
+            CredGuardTheme(traits = traits) {
                 CompositionLocalProvider(LocalInputValidity provides inputValidity) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    Scaffold(
-                        modifier = Modifier.fillMaxSize(),
-                        topBar = {
-                            Column {
-                                TopAppBar(
-                                    title = {
-                                        Column {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        CgScaffold(
+                            activeList = lists[state.selectedTab],
+                            active = !state.showSettings && !state.showSplash,
+                            critical = state.events.any { it.severity == "critical" && !it.suppressed },
+                            modifier = Modifier.fillMaxSize().then(
+                                if (state.showSettings || state.showSplash) Modifier.clearAndSetSemantics {} else Modifier,
+                            ),
+                            topBar = {
+                                Column {
+                                    CgTopBar(
+                                        title = {
                                             Text(
-                                                text = stringResource(R.string.app_name),
-                                                style = MaterialTheme.typography.titleLarge,
+                                                text = stringResource(
+                                                    when {
+                                                        state.selectedTab == MainTab.OVERVIEW -> R.string.app_name
+                                                        !traits.expertMode && state.selectedTab == MainTab.SCOPE -> R.string.cg_protection
+                                                        else -> state.selectedTab.labelRes
+                                                    },
+                                                ),
+                                                style = topBarTitleStyle(),
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
-                                            Text(
-                                                text = state.status.moduleVersion
-                                                    ?: stringResource(
-                                                        R.string.app_subtitle_fallback,
-                                                        stringResource(R.string.app_version_badge),
-                                                    ),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                    },
-                                    colors = TopAppBarDefaults.topAppBarColors(
-                                        containerColor = MaterialTheme.colorScheme.surface,
-                                    ),
-                                    actions = {
-                                        IconButton(
-                                            onClick = { viewModel.refreshAll() },
-                                            enabled = state.busyMessage == null && !state.loading,
-                                        ) {
-                                            Icon(
-                                                Icons.Rounded.Refresh,
-                                                contentDescription = stringResource(R.string.action_refresh),
-                                            )
-                                        }
-                                        // Settings moved from the navigation-icon slot (reserved
-                                        // for back/drawer) to the trailing actions.
-                                        IconButton(onClick = { viewModel.openSettings() }) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Settings,
-                                                contentDescription = stringResource(R.string.action_settings),
-                                            )
-                                        }
-                                    },
-                                )
-                                BusyStatusBar(loading = state.loading, busyMessage = state.busyMessage)
+                                        },
+                                        actions = {
+                                            IconButton(
+                                                onClick = { viewModel.refreshAll() },
+                                                enabled = !busy && !state.refreshingLogs,
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.Refresh,
+                                                    contentDescription = stringResource(R.string.action_refresh),
+                                                )
+                                            }
+                                            // Settings moved from the navigation-icon slot (reserved
+                                            // for back/drawer) to the trailing actions.
+                                            IconButton(onClick = { viewModel.openSettings() }) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Settings,
+                                                    contentDescription = stringResource(R.string.action_settings),
+                                                )
+                                            }
+                                        },
+                                    )
+                                    BusyStatusBar(loading = state.loading, busyMessage = state.busyMessage)
+                                }
+                            },
+                            bottomBar = {
+                                // Let the editor use the full area above the keyboard.
+                                if (WindowInsets.ime.getBottom(LocalDensity.current) == 0) Column {
+                                    UnsavedChangesBar(
+                                        visible = state.hasEdits,
+                                        changedCount = state.dirtyCount,
+                                        action = state.saveAction,
+                                        issue = issue,
+                                        busy = busy,
+                                        onDiscard = { confirmDiscard = true },
+                                        onSave = { viewModel.saveDraft() },
+                                    )
+                                    CgFloatingNavBar(
+                                        tabs = MainTab.entries.filter { traits.expertMode || it != MainTab.POLICY },
+                                        selected = state.selectedTab,
+                                        select = viewModel::selectTab,
+                                    )
+                                }
+                            },
+                            snackbarHost = {
+                                if (!state.showSettings && !state.showProjectAbout) {
+                                    CredGuardSnackbarHost(hostState = snackbarHostState)
+                                }
+                            },
+                        ) { innerPadding ->
+                            AnimatedContent(
+                                targetState = state.selectedTab,
+                                transitionSpec = {
+                                    (fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 40 }) togetherWith
+                                        fadeOut(tween(120))
+                                },
+                                label = "tab_transition",
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(innerPadding)
+                                    .consumeWindowInsets(innerPadding)
+                                    .imePadding(),
+                                contentAlignment = Alignment.TopCenter,
+                            ) { targetTab ->
+                                tabs.SaveableStateProvider(targetTab.name) {
+                                    TabContent(
+                                        targetTab = targetTab,
+                                        listState = lists.getValue(targetTab),
+                                        state = state,
+                                        viewModel = viewModel,
+                                        onFixNotifications = { fixNotifications(notifLauncher) },
+                                    )
+                                }
                             }
-                        },
-                        bottomBar = {
-                            Column {
-                                UnsavedChangesBar(
-                                    visible = state.isDirty,
-                                    changedCount = state.dirtyCount,
-                                    issue = state.validationIssues.firstOrNull()?.let { issue ->
-                                        stringResource(issue.messageRes, *issue.args.toTypedArray())
-                                    } ?: inputValidity.invalid.values.takeIf { it.isNotEmpty() }?.let { labels ->
-                                        stringResource(R.string.rd_err_fields_invalid, labels.distinct().joinToString("、"))
-                                    },
-                                    busy = state.busyMessage != null,
-                                    onDiscard = { viewModel.discardDraft() },
-                                    onSave = { viewModel.saveDraft() },
-                                )
-                                NavigationBar {
-                                    for (tab in MainTab.entries) {
-                                        val selected = state.selectedTab == tab
-                                        val icon = when (tab) {
-                                            MainTab.OVERVIEW -> if (selected) Icons.Rounded.Shield else Icons.Outlined.Shield
-                                            MainTab.SCOPE -> if (selected) Icons.Rounded.Tune else Icons.Outlined.Tune
-                                            MainTab.POLICY -> if (selected) Icons.Rounded.Security else Icons.Outlined.Security
-                                            MainTab.LOGS -> if (selected) Icons.AutoMirrored.Rounded.ReceiptLong else Icons.AutoMirrored.Outlined.ReceiptLong
+                        }
+
+                        if (confirmDiscard) {
+                            androidx.compose.material3.AlertDialog(
+                                onDismissRequest = { confirmDiscard = false },
+                                title = { Text(stringResource(R.string.edit_discard_title)) },
+                                text = { Text(stringResource(R.string.edit_discard_body)) },
+                                confirmButton = {
+                                    TextButton(onClick = {
+                                        confirmDiscard = false
+                                        viewModel.discardDraft()
+                                    }) {
+                                        Text(stringResource(R.string.action_discard), color = MaterialTheme.colorScheme.error)
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { confirmDiscard = false }) {
+                                        Text(stringResource(R.string.rd_action_keep_editing))
+                                    }
+                                },
+                            )
+                        }
+
+                        state.confirm?.let { request ->
+                            ConfirmDialogHost(
+                                request = request,
+                                saveIssue = issue,
+                                resolvedApps = state.resolvedApps,
+                                onConfirm = { viewModel.confirmPending() },
+                                onDismiss = { viewModel.dismissConfirm() },
+                                onExportFirst = {
+                                    viewModel.dismissConfirm()
+                                    viewModel.setShowExportSheet(true)
+                                },
+                                onDiscardAndExit = {
+                                    viewModel.dismissConfirm()
+                                    viewModel.discardDraft()
+                                    finish()
+                                },
+                            )
+                        }
+
+                        if (state.showTestNotifyChoice) {
+                            TestNotifyChoiceDialog(
+                                saveIssue = issue,
+                                changedCount = state.dirtyCount,
+                                onSaveAndTest = { viewModel.sendTestNotification(saveFirst = true) },
+                                onTestSaved = { viewModel.sendTestNotification(saveFirst = false) },
+                                onDismiss = { viewModel.dismissTestNotifyChoice() },
+                            )
+                        }
+
+                        if (state.showExportSheet) {
+                            val filtered = state.rememberFilteredEvents()
+                            ExportLogsBottomSheet(
+                                filteredCount = filtered.size,
+                                busy = busy,
+                                fullAvailable = state.rootGranted == true,
+                                onDismiss = { viewModel.setShowExportSheet(false) },
+                                onSaveToDevice = { format ->
+                                    val fileName = viewModel.suggestedExportFileName(format)
+                                    viewModel.beginExport(format, filtered)
+                                    try {
+                                        when (format) {
+                                            ExportFormat.FULL_ZIP -> createZipLauncher.launch(fileName)
+                                            ExportFormat.FILTERED_JSONL -> createJsonlLauncher.launch(fileName)
                                         }
-                                        val label = stringResource(tab.labelRes)
-                                        NavigationBarItem(
-                                            selected = selected,
-                                            onClick = { viewModel.selectTab(tab) },
-                                            icon = { Icon(icon, contentDescription = null) },
-                                            label = { Text(label) },
+                                    } catch (_: android.content.ActivityNotFoundException) {
+                                        viewModel.completeExport(null, format)
+                                        viewModel.showSnackbar(getString(R.string.export_no_picker), isError = true)
+                                    }
+                                },
+                                onShare = { format -> viewModel.prepareShareFile(format, filtered) },
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = state.showSettings,
+                            modifier = if (state.showProjectAbout || diagnostics) Modifier.clearAndSetSemantics {} else Modifier,
+                            enter = fadeIn(tween(180)) + slideInHorizontally(tween(200)) { it / 6 },
+                            exit = fadeOut(tween(140)) + slideOutHorizontally(tween(160)) { it / 6 },
+                        ) {
+                            PredictivePane(state.showSettings && !state.showProjectAbout && !diagnostics, viewModel::closeSettings) {
+                                SettingsScreen(
+                                    state = state,
+                                    currentLanguage = currentLanguage,
+                                    active = !state.showProjectAbout && !diagnostics,
+                                    onAppearance = viewModel::setAppearance,
+                                    onDiagnostics = { diagnostics = true },
+                                    onExportBackup = { backupLauncher.launch("CredGuard-backup.zip") },
+                                    onImportBackup = { merge ->
+                                        mergeImport = merge
+                                        importLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
+                                    },
+                                    snackbarHostState = if (!state.showProjectAbout && !diagnostics) snackbarHostState else null,
+                                    onBack = { viewModel.closeSettings() },
+                                    onUpdateEventBufferSize = { viewModel.updateEventBufferSize(it) },
+                                    onUpdateDaemonLogLines = { viewModel.updateDaemonLogLines(it) },
+                                    onToggleDefaultHideSuppressed = { viewModel.updateDefaultHideSuppressed(it) },
+                                    onToggleReconcileHistorical = { viewModel.updateReconcileHistoricalAllowlist(it) },
+                                    onPruneAllowlistedHistory = { viewModel.requestPruneHistory() },
+                                    onSelectLanguage = { lang ->
+                                        viewModel.syncLanguageToConfig(lang.toDaemonLanguage())
+                                        LocaleHelper.applyLanguage(this@MainActivity, lang)
+                                        currentLanguage = lang
+                                    },
+                                    onToggleSplashAnimation = { viewModel.updateShowSplashAnimation(it) },
+                                    onToggleAutoRefreshOnResume = { viewModel.updateAutoRefreshOnResume(it) },
+                                    onOpenProjectAbout = { viewModel.openProjectAbout() },
+                                )
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = state.showProjectAbout,
+                            enter = fadeIn(tween(180)) + slideInHorizontally(tween(200)) { it / 5 },
+                            exit = fadeOut(tween(140)) + slideOutHorizontally(tween(160)) { it / 5 },
+                        ) {
+                            PredictivePane(state.showProjectAbout, viewModel::closeProjectAbout) {
+                                ProjectAboutScreen(
+                                    state = state,
+                                    snackbarHostState = snackbarHostState,
+                                    onBack = { viewModel.closeProjectAbout() },
+                                    onCopyText = { label, text -> viewModel.copyToClipboard(label, text) },
+                                    onCopyFallback = { label, text ->
+                                        viewModel.copyToClipboard(label, text, getString(R.string.msg_no_browser_copied))
+                                    },
+                                )
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = diagnostics && state.showSettings,
+                            enter = fadeIn(),
+                            exit = fadeOut(),
+                        ) {
+                            PredictivePane(diagnostics && state.showSettings, { diagnostics = false }) {
+                                CgScaffold(
+                                    topBar = {
+                                        CgTopBar(
+                                            title = { Text(stringResource(R.string.cg_diagnostics)) },
+                                            navigationIcon = {
+                                                TextButton(onClick = { diagnostics = false }) {
+                                                    Text(stringResource(R.string.action_back))
+                                                }
+                                            },
                                         )
+                                    },
+                                    snackbarHost = { CredGuardSnackbarHost(hostState = snackbarHostState) },
+                                ) { padding ->
+                                    LazyColumn(
+                                        contentPadding = padding,
+                                        modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
+                                    ) {
+                                        item { DeviceGuide(state.status, initiallyOpen = true) }
                                     }
                                 }
                             }
-                        },
-                        snackbarHost = {
-                            if (!state.showSettings && !state.showProjectAbout) {
-                                CredGuardSnackbarHost(hostState = snackbarHostState)
-                            }
-                        },
-                    ) { innerPadding ->
-                        AnimatedContent(
-                            targetState = state.selectedTab,
-                            transitionSpec = {
-                                (fadeIn(tween(180)) + slideInVertically(tween(180)) { it / 40 }) togetherWith
-                                    fadeOut(tween(120))
-                            },
-                            label = "tab_transition",
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(innerPadding),
-                        ) { targetTab ->
-                            when (targetTab) {
-                                MainTab.OVERVIEW -> OverviewScreen(
-                                    state = state,
-                                    listState = overviewList,
-                                    onFixNotifications = { fixNotifications(notifLauncher) },
-                                    onRetryRoot = { viewModel.refreshAll() },
-                                    onStartOrRestart = { viewModel.startOrRestartDaemon() },
-                                    onRequestStop = { viewModel.requestStopDaemon() },
-                                    onTestNotify = { viewModel.requestTestNotification() },
-                                    onResetBaseline = { viewModel.requestResetBaseline() },
-                                    onOptimizeWakeWhitelist = { viewModel.optimizeWakeWhitelist() },
-                                    onOpenExportSheet = { viewModel.setShowExportSheet(true) },
-                                    onOpenLogs = { filter -> viewModel.openLogsWithFilter(filter) },
-                                    onOpenEvent = { key -> viewModel.focusEvent(key) },
-                                    onOpenPolicy = { viewModel.selectTab(MainTab.POLICY) },
-                                    onOpenScope = { viewModel.selectTab(MainTab.SCOPE) },
-                                )
-
-                                MainTab.SCOPE -> ScopeScreen(
-                                    state = state,
-                                    listState = scopeList,
-                                    onApplyPreset = { viewModel.applyPreset(it) },
-                                    onUpdateDraft = { viewModel.updateDraft(it) },
-                                    onToggleHardening = { viewModel.toggleHardening(it) },
-                                )
-
-                                MainTab.POLICY -> PolicyScreen(
-                                    state = state,
-                                    listState = policyList,
-                                    onUpdateDraft = { viewModel.updateDraft(it) },
-                                    onUpdateDraftWithUndo = { msg, apply, revert ->
-                                        viewModel.updateDraftWithUndo(msg, apply, revert)
-                                    },
-                                    onTestNotify = { viewModel.requestTestNotification() },
-                                    onOptimizeWakeWhitelist = { viewModel.optimizeWakeWhitelist() },
-                                    onLoadInstalledApps = { viewModel.loadInstalledAppsIfNeeded() },
-                                )
-
-                                MainTab.LOGS -> LogsScreen(
-                                    state = state,
-                                    listState = logsList,
-                                    onSelectLogSource = { viewModel.selectLogSource(it) },
-                                    onSetFilter = { viewModel.setEventFilter(it) },
-                                    onToggleHideSuppressed = { viewModel.setHideSuppressed(it) },
-                                    onSearchChange = { viewModel.setSearchQuery(it) },
-                                    onClearFilters = { viewModel.clearLogFilters() },
-                                    onRefresh = { viewModel.refreshLogsOnly() },
-                                    onOpenExportSheet = { viewModel.setShowExportSheet(true) },
-                                    onOpenSettings = { viewModel.openSettings() },
-                                    onRequestClearEvents = { viewModel.requestClearEvents() },
-                                    onCopyText = { label, text -> viewModel.copyToClipboard(label, text) },
-                                    onAllowUidNow = { uid -> viewModel.requestAllowUid(uid) },
-                                    onShowAllForApp = { uid, pkg -> viewModel.showAllEventsForApp(uid, pkg) },
-                                    onFocusHandled = { found -> viewModel.onFocusEventHandled(found) },
-                                )
-                            }
                         }
-                    }
 
-                    state.confirm?.let { request ->
-                        ConfirmDialogHost(
-                            request = request,
-                            resolvedApps = state.resolvedApps,
-                            onConfirm = { viewModel.confirmPending() },
-                            onDismiss = { viewModel.dismissConfirm() },
-                            onExportFirst = {
-                                viewModel.dismissConfirm()
-                                viewModel.setShowExportSheet(true)
-                            },
-                            onDiscardAndExit = {
-                                viewModel.dismissConfirm()
-                                viewModel.discardDraft()
-                                finish()
-                            },
-                        )
-                    }
-
-                    if (state.showTestNotifyChoice) {
-                        TestNotifyChoiceDialog(
-                            changedCount = state.dirtyCount,
-                            onSaveAndTest = { viewModel.sendTestNotification(saveFirst = true) },
-                            onTestSaved = { viewModel.sendTestNotification(saveFirst = false) },
-                            onDismiss = { viewModel.dismissTestNotifyChoice() },
-                        )
-                    }
-
-                    if (state.showExportSheet) {
-                        val filteredCount = remember(
-                            state.events,
-                            state.eventFilter,
-                            state.hideSuppressed,
-                            state.searchQuery,
+                        AnimatedVisibility(
+                            visible = state.showSplash,
+                            exit = fadeOut(tween(180)),
                         ) {
-                            viewModel.filteredEventsForCurrentState().size
+                            SplashOverlay(onFinished = { viewModel.dismissSplash() })
                         }
-                        ExportLogsBottomSheet(
-                            filteredCount = filteredCount,
-                            busy = state.busyMessage != null,
-                            onDismiss = { viewModel.setShowExportSheet(false) },
-                            onSaveToDevice = { format ->
-                                pendingExportFormat = format
-                                val fileName = viewModel.suggestedExportFileName(format)
-                                when (pendingExportFormat) {
-                                    ExportFormat.FULL_ZIP -> createZipLauncher.launch(fileName)
-                                    ExportFormat.FILTERED_JSONL -> createJsonlLauncher.launch(fileName)
-                                }
-                            },
-                            onShare = { format ->
-                                viewModel.prepareShareFile(format) { file, mimeType ->
-                                    shareExportFile(file, mimeType)
-                                }
-                            },
-                        )
                     }
-
-                    AnimatedVisibility(
-                        visible = state.showSettings,
-                        enter = fadeIn(tween(180)) + slideInHorizontally(tween(200)) { it / 6 },
-                        exit = fadeOut(tween(140)) + slideOutHorizontally(tween(160)) { it / 6 },
-                    ) {
-                        SettingsScreen(
-                            state = state,
-                            currentLanguage = currentLanguage,
-                            snackbarHostState = if (!state.showProjectAbout) snackbarHostState else null,
-                            onBack = { viewModel.closeSettings() },
-                            onUpdateEventBufferSize = { viewModel.updateEventBufferSize(it) },
-                            onUpdateDaemonLogLines = { viewModel.updateDaemonLogLines(it) },
-                            onToggleDefaultHideSuppressed = { viewModel.updateDefaultHideSuppressed(it) },
-                            onToggleReconcileHistorical = { viewModel.updateReconcileHistoricalAllowlist(it) },
-                            onPruneAllowlistedHistory = { viewModel.requestPruneHistory() },
-                            onSelectLanguage = { lang ->
-                                AppInfoResolver.clearLabelCache()
-                                viewModel.syncLanguageToConfig(lang.toDaemonLanguage())
-                                LocaleHelper.applyLanguage(this@MainActivity, lang)
-                            },
-                            onToggleSplashAnimation = { viewModel.updateShowSplashAnimation(it) },
-                            onToggleAutoRefreshOnResume = { viewModel.updateAutoRefreshOnResume(it) },
-                            onOpenProjectAbout = { viewModel.openProjectAbout() },
-                        )
-                    }
-
-                    AnimatedVisibility(
-                        visible = state.showProjectAbout,
-                        enter = fadeIn(tween(180)) + slideInHorizontally(tween(200)) { it / 5 },
-                        exit = fadeOut(tween(140)) + slideOutHorizontally(tween(160)) { it / 5 },
-                    ) {
-                        ProjectAboutScreen(
-                            state = state,
-                            snackbarHostState = snackbarHostState,
-                            onBack = { viewModel.closeProjectAbout() },
-                            onCopyText = { label, text -> viewModel.copyToClipboard(label, text) },
-                            onShowMessage = { msg -> viewModel.showSnackbar(msg) },
-                        )
-                    }
-
-                    AnimatedVisibility(
-                        visible = state.showSplash,
-                        exit = fadeOut(tween(180)),
-                    ) {
-                        SplashOverlay(onFinished = { viewModel.dismissSplash() })
-                    }
-                }
                 }
             }
         }
@@ -492,7 +550,9 @@ class MainActivity : ComponentActivity() {
         val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
             putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
         }
-        runCatching { startActivity(intent) }
+        runCatching { startActivity(intent) }.onFailure {
+            viewModel.showSnackbar(getString(R.string.cfg_settings_unavailable), isError = true)
+        }
     }
 
     private fun shareExportFile(file: File, mimeType: String) {
@@ -509,6 +569,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        RootShell.setBackground(false)
+    }
+
+    override fun onStop() {
+        RootShell.setBackground(true)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         viewModel.onAppResumed()
@@ -522,6 +592,7 @@ class MainActivity : ComponentActivity() {
 
     private fun handleDeepLink(intent: Intent?, fromLaunch: Boolean) {
         if (intent?.getStringExtra(EXTRA_OPEN_TAB) != "logs") return
+        notificationNavigation++
         if (fromLaunch) viewModel.dismissSplash()
         // Focus the exact event the notification was about (event_id from the redesign daemon).
         viewModel.openFromNotification(intent.getStringExtra(EXTRA_EVENT_ID))
@@ -531,10 +602,109 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@androidx.compose.runtime.Composable
+@Composable
+private fun TabContent(
+    targetTab: MainTab,
+    listState: LazyListState,
+    state: CredGuardUiState,
+    viewModel: CredGuardViewModel,
+    onFixNotifications: () -> Unit,
+) {
+    Box(Modifier.widthIn(max = 760.dp).fillMaxSize()) {
+        if ((targetTab == MainTab.SCOPE || targetTab == MainTab.POLICY) && !state.configReady) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                SectionCard(
+                    title = stringResource(if (state.loading) R.string.overview_checking else R.string.edit_unavailable),
+                ) {
+                    if (!state.loading) {
+                        Text(
+                            stringResource(
+                                when {
+                                    state.rootGranted != true -> state.rootIssueBody
+                                    !state.statusReadFailed && !state.status.moduleInstalled -> R.string.banner_no_module_body
+                                    else -> R.string.edit_unavailable_body
+                                },
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        FilledTonalButton(onClick = { viewModel.refreshAll() }, enabled = state.busyMessage == null) {
+                            Text(stringResource(R.string.rd_action_recheck))
+                        }
+                    }
+                }
+            }
+        } else when (targetTab) {
+            MainTab.OVERVIEW -> OverviewScreen(
+                state = state,
+                listState = listState,
+                onFixNotifications = onFixNotifications,
+                onRetryRoot = { viewModel.refreshAll() },
+                onStartOrRestart = { viewModel.startOrRestartDaemon() },
+                onRequestStop = { viewModel.requestStopDaemon() },
+                onTestNotify = { viewModel.requestTestNotification() },
+                onResetBaseline = { viewModel.requestResetBaseline() },
+                onOptimizeWakeWhitelist = { viewModel.optimizeWakeWhitelist() },
+                onOpenExportSheet = { viewModel.setShowExportSheet(true) },
+                onOpenLogs = { filter -> viewModel.openLogsWithFilter(filter) },
+                onOpenEvent = { key -> viewModel.focusEvent(key) },
+                onOpenPolicy = { viewModel.selectTab(MainTab.POLICY) },
+                onOpenScope = { viewModel.selectTab(MainTab.SCOPE) },
+            )
+
+            MainTab.SCOPE -> ScopeScreen(
+                state = state,
+                listState = listState,
+                onApplyPreset = { viewModel.applyPreset(it) },
+                onUpdateDraft = { viewModel.updateDraft(it) },
+                onToggleHardening = { viewModel.toggleHardening(it) },
+                onLoadInstalledApps = viewModel::loadInstalledAppsIfNeeded,
+            )
+
+            MainTab.POLICY -> PolicyScreen(
+                state = state,
+                listState = listState,
+                onUpdateDraft = { viewModel.updateDraft(it) },
+                onUpdateDraftWithUndo = { msg, apply, revert ->
+                    viewModel.updateDraftWithUndo(msg, apply, revert)
+                },
+                onTestNotify = { viewModel.requestTestNotification() },
+                onOptimizeWakeWhitelist = { viewModel.optimizeWakeWhitelist() },
+                onLoadInstalledApps = { viewModel.loadInstalledAppsIfNeeded() },
+            )
+
+            MainTab.LOGS -> LogsScreen(
+                state = state,
+                listState = listState,
+                onSelectLogSource = { viewModel.selectLogSource(it) },
+                onSetFilter = { viewModel.setEventFilter(it) },
+                onToggleHideSuppressed = { viewModel.setHideSuppressed(it) },
+                onSearchChange = { viewModel.setSearchQuery(it) },
+                onClearFilters = { viewModel.clearLogFilters() },
+                onRefresh = {
+                    if (state.rootGranted == true && state.status.moduleInstalled && !state.statusReadFailed) {
+                        viewModel.refreshLogsOnly()
+                    } else {
+                        viewModel.refreshAll()
+                    }
+                },
+                onOpenExportSheet = { viewModel.setShowExportSheet(true) },
+                onOpenSettings = { viewModel.openSettings() },
+                onRequestClearEvents = { viewModel.requestClearEvents() },
+                onCopyText = { label, text -> viewModel.copyToClipboard(label, text) },
+                onAllowUidNow = { uid -> viewModel.requestAllowUid(uid) },
+                onShowAllForApp = viewModel::showAllEventsForApp,
+                onFocusHandled = { found -> viewModel.onFocusEventHandled(found) },
+            )
+        }
+    }
+}
+
+@Composable
 private fun UnsavedChangesBar(
     visible: Boolean,
     changedCount: Int,
+    action: SaveAction = SaveAction.HOT_RELOAD,
     issue: String?,
     busy: Boolean,
     onDiscard: () -> Unit,
@@ -545,57 +715,54 @@ private fun UnsavedChangesBar(
         enter = fadeIn(tween(180)) + expandVertically(),
         exit = fadeOut(tween(140)) + shrinkVertically(),
     ) {
+        val colors = MaterialTheme.colorScheme
         Surface(
-            color = if (issue != null) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
-            tonalElevation = 2.dp,
+            color = if (issue == null) colors.primaryContainer else colors.errorContainer,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = issue ?: stringResource(R.string.rd_unsaved_count, changedCount),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Medium,
-                        color = if (issue != null) {
-                            MaterialTheme.colorScheme.onErrorContainer
-                        } else {
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        },
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (issue == null) {
+            BoxWithConstraints(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                val compact = maxWidth < 440.dp * LocalDensity.current.fontScale
+                val message: @Composable () -> Unit = {
+                    Column {
                         Text(
-                            text = stringResource(R.string.rd_unsaved_restart_hint),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
-                            maxLines = 1,
+                            issue ?: stringResource(R.string.rd_unsaved_count, changedCount),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
+                        )
+                        if (issue == null) Text(
+                            stringResource(action.hint),
+                            style = MaterialTheme.typography.bodySmall,
                         )
                     }
                 }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    TextButton(onClick = onDiscard, enabled = !busy) {
-                        Text(stringResource(R.string.action_discard))
+                val actions: @Composable () -> Unit = {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = onDiscard, enabled = !busy) {
+                            Text(stringResource(R.string.action_discard))
+                        }
+                        Button(
+                            onClick = onSave,
+                            enabled = !busy && issue == null,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                            modifier = Modifier.pressScale(!busy && issue == null),
+                        ) {
+                            Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(if (compact) R.string.edit_short_save else action.label))
+                        }
                     }
-                    val canSave = !busy && issue == null
-                    FilledTonalButton(
-                        onClick = onSave,
-                        enabled = canSave,
-                        modifier = Modifier.pressScale(canSave),
-                    ) {
-                        Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(stringResource(R.string.action_save_reload))
+                }
+                if (compact) {
+                    Column(Modifier.fillMaxWidth()) {
+                        message()
+                        Box(Modifier.align(Alignment.End)) { actions() }
+                    }
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f).padding(end = 8.dp)) { message() }
+                        actions()
                     }
                 }
             }

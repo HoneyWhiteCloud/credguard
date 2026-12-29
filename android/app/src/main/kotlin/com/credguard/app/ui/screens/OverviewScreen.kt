@@ -2,53 +2,46 @@
 
 package com.credguard.app.ui.screens
 
-import androidx.compose.ui.tooling.preview.Preview
-import androidx.compose.foundation.lazy.rememberLazyListState
-import com.credguard.app.ui.theme.CredGuardTheme
-import com.credguard.app.data.DaemonStatus
-import com.credguard.app.data.EventRecord
-import com.credguard.app.data.ResolvedAppInfo
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateIntAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -56,29 +49,39 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLocale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.credguard.app.R
 import com.credguard.app.data.AppInfoResolver
+import com.credguard.app.data.DaemonStatus
+import com.credguard.app.data.EventRecord
+import com.credguard.app.data.ResolvedAppInfo
 import com.credguard.app.data.RootCheck
+import com.credguard.app.notify.NotificationHelper
 import com.credguard.app.ui.CredGuardUiState
 import com.credguard.app.ui.EventFilter
 import com.credguard.app.ui.components.AppIconBadge
-import com.credguard.app.ui.components.PulsingStatusDot
 import com.credguard.app.ui.components.SectionCard
-import com.credguard.app.ui.components.pressScale
+import com.credguard.app.ui.theme.CredGuardTheme
 import com.credguard.app.ui.theme.TabularTextStyle
 import java.text.SimpleDateFormat
 import java.util.Date
-import java.util.Locale
 
 @Composable
 fun OverviewScreen(
@@ -98,484 +101,369 @@ fun OverviewScreen(
     onOpenScope: () -> Unit,
 ) {
     val status = state.status
-    val selinuxOk = status.selinuxMode.equals("Enforcing", ignoreCase = true)
-    val recentCriticals = state.events.filter { it.severity == "critical" && !it.suppressed }.take(3)
-
-    val heroBg by animateColorAsState(
-        targetValue = if (status.running) {
-            MaterialTheme.colorScheme.primaryContainer
-        } else {
-            MaterialTheme.colorScheme.errorContainer
-        },
-        animationSpec = tween(320),
-        label = "hero_bg",
-    )
-
-    val animTotalEvents by animateIntAsState(status.totalEvents, tween(360), label = "total_ev")
-    val animCriticalEvents by animateIntAsState(status.criticalEvents, tween(360), label = "crit_ev")
-    val animBaselineCount by animateIntAsState(status.baselineCount, tween(360), label = "base_cnt")
-    val animAttachedProbes by animateIntAsState(status.attachedProbes, tween(360), label = "probes_cnt")
+    val idle = state.busyMessage == null && !state.loading
+    // The default DaemonStatus is not a measurement. Don't show "stopped", zero alerts or
+    // missing kernel features while waiting for root, or after a failed status read.
+    val hasStatus = state.rootGranted == true && !state.statusReadFailed &&
+        (!state.loading || status.moduleInstalled || status.running)
+    val recentCriticals = remember(state.events) {
+        state.events.asSequence().filter { it.severity == "critical" && !it.suppressed }.take(3).toList()
+    }
 
     LazyColumn(
         state = listState,
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item { Spacer(modifier = Modifier.height(4.dp)) }
-
-        item {
-            AnimatedVisibility(
-                visible = state.rootChecking,
-                enter = fadeIn(tween(220)) + expandVertically(),
-                exit = fadeOut(tween(160)) + shrinkVertically(),
-            ) {
-                BannerCard(
+        item(key = "status") {
+            when {
+                hasStatus -> DaemonCard(status, idle, onStartOrRestart, onRequestStop)
+                state.rootChecking -> Notice(
                     title = stringResource(R.string.rd_root_waiting_title),
                     body = stringResource(R.string.rd_root_waiting_body),
-                    isError = false,
+                    icon = Icons.Rounded.HourglassTop,
+                )
+                state.loading -> Notice(
+                    title = stringResource(R.string.overview_checking),
+                    icon = Icons.Rounded.HourglassTop,
+                )
+                state.rootGranted != true -> {
+                    val title = when (state.rootCheck) {
+                        RootCheck.TIMEOUT -> R.string.rd_root_timeout_title
+                        RootCheck.UNAVAILABLE -> R.string.rd_root_unavailable_title
+                        else -> R.string.banner_no_root_title
+                    }
+                    Notice(
+                        title = stringResource(title),
+                        body = stringResource(state.rootIssueBody),
+                        error = true,
+                        action = stringResource(R.string.rd_action_recheck),
+                        enabled = idle,
+                        onAction = onRetryRoot,
+                    )
+                }
+                else -> Notice(
+                    title = stringResource(R.string.overview_failed),
+                    body = stringResource(R.string.overview_failed_body),
+                    error = true,
+                    action = stringResource(R.string.rd_action_retry),
+                    enabled = idle,
+                    onAction = onRetryRoot,
                 )
             }
         }
 
-        item {
-            AnimatedVisibility(
-                visible = state.rootGranted == false || (state.rootGranted == true && !status.moduleInstalled && !state.loading),
-                enter = fadeIn(tween(220)) + expandVertically(),
-                exit = fadeOut(tween(160)) + shrinkVertically(),
-            ) {
-                if (state.rootGranted == false) {
-                    val (titleRes, bodyRes) = when (state.rootCheck) {
-                        RootCheck.TIMEOUT -> R.string.rd_root_timeout_title to R.string.rd_root_timeout_body
-                        RootCheck.UNAVAILABLE -> R.string.rd_root_unavailable_title to R.string.rd_root_unavailable_body
-                        else -> R.string.banner_no_root_title to R.string.rd_root_denied_body
-                    }
-                    BannerCard(
-                        title = stringResource(titleRes),
-                        body = stringResource(bodyRes),
-                        isError = true,
-                        actionLabel = stringResource(R.string.rd_action_recheck),
-                        onAction = onRetryRoot,
-                    )
-                } else {
-                    BannerCard(
-                        title = stringResource(R.string.banner_no_module_title),
-                        body = stringResource(R.string.banner_no_module_body),
-                        isError = true,
-                    )
-                }
+        if (hasStatus && !status.moduleInstalled) {
+            item(key = "module") {
+                Notice(
+                    title = stringResource(R.string.banner_no_module_title),
+                    body = stringResource(R.string.banner_no_module_body),
+                    error = true,
+                    action = stringResource(R.string.rd_action_recheck),
+                    enabled = idle,
+                    onAction = onRetryRoot,
+                )
             }
         }
-
-        item {
-            AnimatedVisibility(
-                visible = !state.notificationsGranted,
-                enter = fadeIn(tween(220)) + expandVertically(),
-                exit = fadeOut(tween(160)) + shrinkVertically(),
-            ) {
-                BannerCard(
+        if (!state.notificationsGranted) {
+            item(key = "notifications") {
+                Notice(
                     title = stringResource(R.string.banner_no_notif_title),
                     body = stringResource(R.string.banner_no_notif_body),
-                    isError = false,
-                    actionLabel = stringResource(R.string.banner_no_notif_action),
+                    icon = Icons.Rounded.NotificationsOff,
+                    action = stringResource(R.string.banner_no_notif_action),
                     onAction = onFixNotifications,
                 )
             }
         }
-
-        item {
-            AnimatedVisibility(
-                visible = state.rootGranted == true && status.moduleInstalled && !status.batteryWhitelisted,
-                enter = fadeIn(tween(220)) + expandVertically(),
-                exit = fadeOut(tween(160)) + shrinkVertically(),
-            ) {
-                BannerCard(
+        if (hasStatus && status.moduleInstalled && !state.configLoaded && !state.loading) {
+            item(key = "config_error") {
+                Notice(
+                    title = stringResource(R.string.edit_unavailable),
+                    body = stringResource(R.string.edit_unavailable_body),
+                    error = true,
+                    action = stringResource(R.string.rd_action_retry),
+                    enabled = idle,
+                    onAction = onRetryRoot,
+                )
+            }
+        }
+        if (state.configReady && !status.batteryWhitelisted) {
+            item(key = "battery") {
+                Notice(
                     title = stringResource(R.string.banner_battery_title),
-                    body = stringResource(R.string.banner_battery_body),
-                    isError = false,
-                    actionLabel = stringResource(R.string.banner_battery_action),
+                    body = stringResource(
+                        R.string.overview_wake,
+                        state.savedConfig.notifyAppPackage.ifBlank { "com.credguard.app" },
+                    ),
+                    icon = Icons.Rounded.BatterySaver,
+                    action = stringResource(R.string.overview_wake_action),
+                    enabled = idle,
                     onAction = onOptimizeWakeWhitelist,
                 )
             }
         }
-
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = heroBg),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(Color.White.copy(alpha = 0.08f), Color.Transparent),
-                            ),
-                        ),
-                ) {
-                    Column(modifier = Modifier.padding(18.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Icon(
-                                    imageVector = if (status.running) Icons.Rounded.Shield else Icons.Rounded.WarningAmber,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(28.dp),
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            text = stringResource(
-                                                if (status.running) R.string.hero_running else R.string.hero_stopped,
-                                            ),
-                                            style = MaterialTheme.typography.titleLarge,
-                                            fontWeight = FontWeight.Bold,
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        PulsingStatusDot(active = status.running)
-                                    }
-                                    Text(
-                                        text = buildString {
-                                            append(status.moduleVersion ?: stringResource(R.string.hero_module_missing))
-                                            status.pid?.let { append(" · PID $it") }
-                                        },
-                                        style = MaterialTheme.typography.bodySmall.merge(TabularTextStyle),
-                                    )
-                                }
-                            }
-
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (selinuxOk) {
-                                    MaterialTheme.colorScheme.secondaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.error
-                                },
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.hero_selinux_badge, status.selinuxMode),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (selinuxOk) {
-                                        MaterialTheme.colorScheme.onSecondaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onError
-                                    },
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(14.dp))
-
+        item(key = "device") { com.credguard.app.ui.components.DeviceGuide(status) }
+        if (hasStatus) {
+            if (state.logsReadFailed) {
+                item(key = "stale") {
+                    Notice(
+                        title = stringResource(R.string.logs_stale),
+                        action = stringResource(R.string.rd_action_retry),
+                        enabled = idle && !state.refreshingLogs,
+                        onAction = onRetryRoot,
+                    )
+                }
+            }
+            item(key = "metrics") {
+                SectionCard(title = stringResource(R.string.section_metrics_title)) {
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
                         FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            maxItemsInEachRow = if (maxWidth < 280.dp * LocalDensity.current.fontScale) 1 else 2,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            HeroBadge(
-                                label = "RSS ${status.rssKb?.let { String.format(Locale.US, "%.1f MB", it / 1024.0) } ?: "—"}",
+                            Metric(
+                                label = stringResource(R.string.metric_recorded_events),
+                                count = status.totalEvents,
+                                modifier = Modifier.weight(1f),
+                                onClick = { onOpenLogs(EventFilter.ALL) },
                             )
-                            HeroBadge(label = "OOM ${status.oomScoreAdj ?: "—"}")
-                            HeroBadge(label = "cgroup ${status.cgroupV2 ?: "—"}")
-                            HeroBadge(label = stringResource(R.string.hero_probes_count, animAttachedProbes))
+                            Metric(
+                                label = stringResource(R.string.metric_critical_alerts),
+                                count = status.criticalEvents,
+                                highlight = status.criticalEvents > 0,
+                                modifier = Modifier.weight(1f),
+                                onClick = { onOpenLogs(EventFilter.CRITICAL) },
+                            )
                         }
                     }
-                }
-            }
-        }
-
-        item {
-            SectionCard(
-                title = stringResource(R.string.section_control_title),
-                subtitle = stringResource(R.string.section_control_subtitle),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = onStartOrRestart,
-                        enabled = state.busyMessage == null,
-                        modifier = Modifier.weight(1f).pressScale(state.busyMessage == null),
-                    ) {
-                        Icon(
-                            imageVector = if (status.running) Icons.Rounded.RestartAlt else Icons.Rounded.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            stringResource(
-                                if (status.running) R.string.btn_restart_daemon else R.string.btn_start_daemon,
+                    Spacer(Modifier.height(8.dp))
+                    if (state.configReady) {
+                        OverviewRow(
+                            label = stringResource(R.string.metric_trusted_apps),
+                            detail = stringResource(
+                                R.string.metric_trusted_value,
+                                state.autoAllowedEntries.size,
+                                state.savedConfig.allowedEscalationUids.size,
                             ),
+                            onClick = onOpenPolicy,
                         )
                     }
-
-                    OutlinedButton(
-                        onClick = onRequestStop,
-                        enabled = state.busyMessage == null && status.running,
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = MaterialTheme.colorScheme.error,
-                        ),
-                        modifier = Modifier.weight(1f).pressScale(state.busyMessage == null && status.running),
-                    ) {
-                        Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.btn_stop_daemon))
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FilledTonalButton(
-                        onClick = onTestNotify,
-                        enabled = state.busyMessage == null,
-                        modifier = Modifier.weight(1f).pressScale(state.busyMessage == null),
-                    ) {
-                        Icon(Icons.Rounded.NotificationsActive, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.btn_test_notify), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-
-                    FilledTonalButton(
-                        onClick = onOpenExportSheet,
-                        enabled = state.busyMessage == null,
-                        modifier = Modifier.weight(1f).pressScale(state.busyMessage == null),
-                    ) {
-                        Icon(Icons.Rounded.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.btn_export_diagnostics), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(6.dp))
-
-                OutlinedButton(
-                    onClick = onResetBaseline,
-                    enabled = state.busyMessage == null,
-                    modifier = Modifier.fillMaxWidth().pressScale(state.busyMessage == null),
-                ) {
-                    Text(stringResource(R.string.btn_reset_baseline))
-                }
-            }
-        }
-
-        item {
-            SectionCard(title = stringResource(R.string.section_metrics_title)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    MetricBox(
-                        label = stringResource(R.string.metric_recorded_events),
-                        value = animTotalEvents.toString(),
-                        onClick = { onOpenLogs(EventFilter.ALL) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    MetricBox(
-                        label = stringResource(R.string.metric_critical_alerts),
-                        value = animCriticalEvents.toString(),
-                        highlightError = status.criticalEvents > 0,
-                        onClick = { onOpenLogs(EventFilter.CRITICAL) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    MetricBox(
-                        label = stringResource(R.string.metric_trusted_apps),
-                        value = stringResource(
-                            R.string.metric_trusted_value,
-                            state.autoAllowedEntries.size,
-                            state.savedConfig.allowedEscalationUids.size,
-                        ),
-                        compact = true,
-                        onClick = onOpenPolicy,
-                        modifier = Modifier.weight(1f),
-                    )
-                    MetricBox(
+                    if (state.appPrefs.appearance.expertMode) OverviewRow(
                         label = stringResource(R.string.metric_baseline_files),
-                        value = stringResource(R.string.metric_baseline_value, animBaselineCount),
-                        compact = true,
+                        detail = stringResource(R.string.metric_baseline_value, status.baselineCount),
+                        enabled = state.configReady && state.appPrefs.appearance.expertMode,
                         onClick = onOpenPolicy,
-                        modifier = Modifier.weight(1f),
                     )
                 }
             }
-        }
 
-        item {
-            SectionCard(title = stringResource(R.string.section_env_title)) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    EnvStatusPill("bpffs", status.bpffs)
-                    EnvStatusPill("tracefs", status.tracefs)
-                    EnvStatusPill("BTF", status.btf)
-                    EnvStatusPill(
-                        label = stringResource(R.string.env_enhanced_mode),
-                        ok = state.savedConfig.enhancedMode,
-                        neutralWhenOff = true,
-                        onClick = onOpenScope,
-                    )
-                    EnvStatusPill(
-                        label = stringResource(R.string.env_sysctl_hardening),
-                        ok = status.hardeningEnabled,
-                        neutralWhenOff = true,
-                        onClick = onOpenScope,
-                    )
-                    EnvStatusPill(
-                        label = stringResource(R.string.env_notif_perm),
-                        ok = state.notificationsGranted,
-                        onClick = if (!state.notificationsGranted) onFixNotifications else null,
-                    )
-                    EnvStatusPill(
-                        label = stringResource(R.string.env_battery_opt),
-                        ok = status.batteryWhitelisted,
-                        onClick = if (!status.batteryWhitelisted) onOptimizeWakeWhitelist else null,
-                    )
-                }
-            }
-        }
-
-        item {
-            SectionCard(
-                title = stringResource(R.string.section_recent_crit_title),
-                subtitle = if (recentCriticals.isEmpty()) {
-                    stringResource(R.string.section_recent_crit_empty_sub)
-                } else {
-                    stringResource(R.string.section_recent_crit_count_sub, recentCriticals.size)
-                },
-                trailing = {
-                    TextButton(onClick = { onOpenLogs(EventFilter.CRITICAL) }) {
-                        Text(stringResource(R.string.action_view_all))
-                    }
-                },
-            ) {
-                if (recentCriticals.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.section_recent_crit_empty_body),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                } else {
-                    recentCriticals.forEachIndexed { idx, ev ->
-                        if (idx > 0) Spacer(modifier = Modifier.height(8.dp))
-                        val appInfo = ev.oldUid?.let { state.resolvedApps[it] ?: AppInfoResolver.getCachedInfo(it) }
-                        val icon = ev.oldUid?.let { AppInfoResolver.getIcon(it) }
-                        val shape = RoundedCornerShape(12.dp)
-                        Surface(
-                            shape = shape,
-                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(shape)
-                                .pressScale()
-                                .clickable(onClickLabel = stringResource(R.string.rd_a11y_open_event)) { onOpenEvent(ev.key) },
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                AppIconBadge(info = appInfo, icon = icon, size = 28.dp)
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text(
-                                            text = ev.event,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = MaterialTheme.colorScheme.error,
-                                            fontWeight = FontWeight.Bold,
-                                        )
-                                        Text(
-                                            text = formatShortTime(ev.unixTsMs),
-                                            style = MaterialTheme.typography.labelSmall.merge(TabularTextStyle),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    val summary = buildString {
-                                        appInfo?.let { append("${it.label} · ") }
-                                        ev.reason?.let { append("$it · ") }
-                                        ev.pid?.let { append("PID $it (${ev.comm ?: "?"}) UID ${ev.oldUid}→${ev.newUid}") }
-                                        ev.integrity?.let { append(it.path) }
-                                    }
-                                    if (summary.isNotEmpty()) {
-                                        Spacer(modifier = Modifier.height(2.dp))
-                                        Text(
-                                            text = summary,
-                                            style = MaterialTheme.typography.bodySmall.merge(TabularTextStyle),
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
+            item(key = "alerts") {
+                SectionCard(title = stringResource(R.string.section_recent_crit_title)) {
+                    if (recentCriticals.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.overview_empty),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        recentCriticals.forEachIndexed { index, event ->
+                            if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            RecentAlert(event, event.oldUid?.let { state.resolvedApps[it] }, onOpenEvent)
                         }
                     }
+                    TextButton(
+                        onClick = { onOpenLogs(EventFilter.CRITICAL) },
+                        modifier = Modifier.align(Alignment.End),
+                    ) {
+                        Text(stringResource(R.string.action_view_all))
+                        Chevron()
+                    }
+                }
+            }
+
+            item(key = "diagnostics") {
+                SectionCard(title = stringResource(R.string.overview_diagnostics)) {
+                    OverviewRow(
+                        label = stringResource(R.string.btn_test_notify),
+                        icon = Icons.Rounded.NotificationsActive,
+                        enabled = idle && status.moduleInstalled,
+                        onClick = onTestNotify,
+                    )
+                    OverviewRow(
+                        label = stringResource(R.string.btn_export_diagnostics),
+                        icon = Icons.Rounded.FolderZip,
+                        enabled = idle,
+                        onClick = onOpenExportSheet,
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    OverviewRow(
+                        label = stringResource(R.string.btn_reset_baseline),
+                        detail = stringResource(R.string.overview_rebuild_note),
+                        icon = Icons.Rounded.Restore,
+                        enabled = idle && status.moduleInstalled,
+                        onClick = onResetBaseline,
+                    )
+                }
+            }
+
+            if (state.appPrefs.appearance.expertMode) item(key = "environment") {
+                SectionCard(title = stringResource(R.string.section_env_title)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        EnvironmentValue("bpffs", status.bpffs)
+                        EnvironmentValue("tracefs", status.tracefs)
+                        EnvironmentValue("BTF", status.btf)
+                        EnvironmentValue(stringResource(R.string.env_notif_perm), state.notificationsGranted)
+                        EnvironmentValue(stringResource(R.string.env_battery_opt), status.batteryWhitelisted)
+                    }
+                    if (status.running) {
+                        EnvironmentValue(stringResource(R.string.cg_freezer), status.cgroupV2 == "/")
+                        Spacer(Modifier.height(12.dp))
+                        val locale = LocalLocale.current.platformLocale
+                        val rss = status.rssKb?.let { String.format(locale, "%.1f MiB", it / 1024.0) }
+                        Text(
+                            text = "RSS ${rss ?: "—"}  ·  OOM ${status.oomScoreAdj ?: "—"}\ncgroup ${status.cgroupV2 ?: "—"}",
+                            style = MaterialTheme.typography.bodyMedium.merge(TabularTextStyle),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    if (state.configReady) {
+                        OverviewRow(
+                            label = stringResource(R.string.env_enhanced_mode),
+                            detail = stringResource(if (state.savedConfig.enhancedMode) R.string.env_yes else R.string.env_no),
+                            onClick = onOpenScope,
+                        )
+                    }
+                    OverviewRow(
+                        label = stringResource(R.string.env_sysctl_hardening),
+                        detail = stringResource(if (status.hardeningEnabled) R.string.env_yes else R.string.env_no),
+                        enabled = state.configReady,
+                        onClick = onOpenScope,
+                    )
                 }
             }
         }
-
-        item { Spacer(modifier = Modifier.height(16.dp)) }
     }
 }
 
 @Composable
-private fun BannerCard(
-    title: String,
-    body: String,
-    isError: Boolean,
-    actionLabel: String? = null,
-    onAction: (() -> Unit)? = null,
+private fun DaemonCard(
+    status: DaemonStatus,
+    idle: Boolean,
+    onStartOrRestart: () -> Unit,
+    onRequestStop: () -> Unit,
 ) {
-    Card(
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (isError) {
-                MaterialTheme.colorScheme.errorContainer
-            } else {
-                MaterialTheme.colorScheme.tertiaryContainer
-            },
-        ),
+    val colors = MaterialTheme.colorScheme
+    val running = status.running
+    val selinuxWarning = status.selinuxMode.equals("Permissive", true) ||
+        status.selinuxMode.equals("Disabled", true)
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = colors.surfaceContainerLow,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
-            modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                imageVector = if (isError) Icons.Rounded.WarningAmber else Icons.Rounded.NotificationsOff,
-                contentDescription = null,
-                modifier = Modifier.size(24.dp),
-            )
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(text = title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                Text(text = body, style = MaterialTheme.typography.bodySmall)
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier.size(48.dp)
+                        .background(if (running) colors.primaryContainer else colors.errorContainer, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (running) Icons.Rounded.Shield else Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = if (running) colors.onPrimaryContainer else colors.onErrorContainer,
+                        modifier = Modifier.size(26.dp),
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(if (running) R.string.overview_running else R.string.hero_stopped),
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics {
+                            heading()
+                            liveRegion = LiveRegionMode.Polite
+                        },
+                    )
+                    val version = listOfNotNull(status.moduleVersion, status.pid?.let { "PID $it" }).joinToString(" · ")
+                    if (version.isNotBlank()) {
+                        Text(
+                            text = version,
+                            style = MaterialTheme.typography.bodySmall.merge(TabularTextStyle),
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                }
             }
-            if (actionLabel != null && onAction != null) {
-                TextButton(onClick = onAction) {
-                    Text(actionLabel)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (running || status.attachedProbes > 0) {
+                    Text(
+                        text = when {
+                            !running -> stringResource(R.string.overview_probes, status.attachedProbes)
+                            status.attachedProbes == 0 -> stringResource(R.string.overview_no_probes)
+                            else -> stringResource(R.string.hero_probes_count, status.attachedProbes)
+                        },
+                        style = MaterialTheme.typography.labelLarge.merge(TabularTextStyle),
+                        color = if (running && status.attachedProbes == 0) colors.error else colors.primary,
+                    )
+                }
+                Text(
+                    text = stringResource(R.string.hero_selinux_badge, status.selinuxMode),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (selinuxWarning) colors.error else colors.onSurfaceVariant,
+                    fontWeight = if (selinuxWarning) FontWeight.Bold else FontWeight.Medium,
+                )
+            }
+
+            if (running) {
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        maxItemsInEachRow = if (maxWidth < 256.dp * LocalDensity.current.fontScale) 1 else 2,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = onStartOrRestart,
+                            enabled = idle && status.moduleInstalled,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.btn_restart_daemon))
+                        }
+                        OutlinedButton(
+                            onClick = onRequestStop,
+                            enabled = idle,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.error),
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.btn_stop_daemon))
+                        }
+                    }
+                }
+            } else if (status.moduleInstalled) {
+                Button(onClick = onStartOrRestart, enabled = idle, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.btn_start_daemon))
                 }
             }
         }
@@ -583,129 +471,239 @@ private fun BannerCard(
 }
 
 @Composable
-private fun HeroBadge(label: String) {
+private fun Notice(
+    title: String,
+    body: String? = null,
+    icon: ImageVector = Icons.Rounded.WarningAmber,
+    error: Boolean = false,
+    action: String? = null,
+    enabled: Boolean = true,
+    onAction: (() -> Unit)? = null,
+) {
+    val colors = MaterialTheme.colorScheme
     Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+        shape = RoundedCornerShape(20.dp),
+        color = if (error) colors.errorContainer else colors.surfaceContainerLow,
+        contentColor = if (error) colors.onErrorContainer else colors.onSurface,
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium.merge(TabularTextStyle),
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-        )
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp))
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.semantics {
+                        heading()
+                        liveRegion = LiveRegionMode.Polite
+                    },
+                )
+            }
+            if (body != null) {
+                Spacer(Modifier.height(6.dp))
+                Text(text = body, style = MaterialTheme.typography.bodyMedium)
+            }
+            if (action != null && onAction != null) {
+                Spacer(Modifier.height(8.dp))
+                FilledTonalButton(onClick = onAction, enabled = enabled, modifier = Modifier.align(Alignment.End)) {
+                    Text(action)
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun MetricBox(
+private fun Metric(
     label: String,
-    value: String,
-    onClick: () -> Unit,
+    count: Int,
     modifier: Modifier = Modifier,
-    highlightError: Boolean = false,
-    compact: Boolean = false,
+    highlight: Boolean = false,
+    onClick: () -> Unit,
 ) {
-    val shape = RoundedCornerShape(14.dp)
+    val colors = MaterialTheme.colorScheme
     Surface(
-        shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        modifier = modifier
-            .clip(shape)
-            .pressScale()
-            .clickable(onClick = onClick),
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = if (highlight) colors.errorContainer else colors.surfaceContainer,
+        contentColor = if (highlight) colors.onErrorContainer else colors.onSurface,
+        modifier = modifier,
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = count.toString(),
+                    style = MaterialTheme.typography.headlineSmall.merge(TabularTextStyle),
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                Chevron()
+            }
+            Text(text = label, style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
+@Composable
+private fun OverviewRow(
+    label: String,
+    detail: String? = null,
+    icon: ImageVector? = null,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val textColor = if (enabled) colors.onSurface else colors.onSurface.copy(alpha = 0.38f)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 4.dp, vertical = 10.dp),
+    ) {
+        if (icon != null) {
+            Icon(icon, contentDescription = null, tint = if (enabled) colors.primary else textColor)
+        }
+        FlowRow(
+            modifier = Modifier.weight(1f),
+            maxItemsInEachRow = if (icon != null) 1 else 2,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodyLarge,
+                color = textColor,
+                modifier = Modifier.padding(end = 8.dp),
             )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = value,
-                style = (if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge)
-                    .merge(TabularTextStyle),
-                fontWeight = FontWeight.Bold,
-                color = if (highlightError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (detail != null) {
+                Text(
+                    text = detail,
+                    style = MaterialTheme.typography.bodyMedium.merge(TabularTextStyle),
+                    color = if (enabled) colors.onSurfaceVariant else textColor,
+                )
+            }
         }
+        if (enabled) Chevron()
     }
 }
 
 @Composable
-private fun EnvStatusPill(
-    label: String,
-    ok: Boolean,
-    neutralWhenOff: Boolean = false,
-    onClick: (() -> Unit)? = null,
+private fun Chevron() {
+    Icon(
+        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+        contentDescription = null,
+        modifier = Modifier.size(20.dp),
+    )
+}
+
+@Composable
+private fun EnvironmentValue(label: String, available: Boolean) {
+    val value = stringResource(if (available) R.string.env_yes else R.string.env_no)
+    Text(
+        text = "$label · $value",
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier
+            .background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    )
+}
+
+@Composable
+private fun RecentAlert(
+    event: EventRecord,
+    resolved: ResolvedAppInfo?,
+    onOpenEvent: (String) -> Unit,
 ) {
-    val shape = RoundedCornerShape(10.dp)
-    val bg = when {
-        ok -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
-        neutralWhenOff -> MaterialTheme.colorScheme.surfaceContainer
-        else -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
+    val app = resolved ?: event.oldUid?.let { AppInfoResolver.getCachedInfo(it) }
+    val icon = event.oldUid?.let { AppInfoResolver.getIcon(it) }
+    val context = LocalContext.current
+    val locale = LocalLocale.current.platformLocale
+    val title = remember(context, locale, event) {
+        NotificationHelper.localizeTitle(
+            context, event.event, event.event, event.reason, event.oldUid, event.newUid,
+            event.integrity?.path ?: event.auxPath,
+        )
     }
-    val iconTint = when {
-        ok -> MaterialTheme.colorScheme.primary
-        neutralWhenOff -> MaterialTheme.colorScheme.onSurfaceVariant
-        else -> MaterialTheme.colorScheme.tertiary
+    val time = remember(event.unixTsMs, locale) {
+        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", locale).format(Date(event.unixTsMs))
     }
-    val baseModifier = if (onClick != null) {
-        Modifier.clip(shape).clickable(onClick = onClick)
-    } else {
-        Modifier
-    }
-    Surface(
-        shape = shape,
-        color = bg,
-        modifier = baseModifier,
+    val summary = listOfNotNull(
+        app?.label,
+        event.comm,
+        event.pid?.let { "PID $it" },
+        if (event.isEscalation && event.oldUid != null && event.newUid != null) null else {
+            listOfNotNull(event.oldUid, event.newUid).takeIf { it.isNotEmpty() }?.joinToString(" → ", prefix = "UID ")
+        },
+        event.reason?.takeUnless { title.contains(it) },
+        event.integrity?.path?.takeUnless { title.contains(it) },
+    ).joinToString(" · ")
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(role = Role.Button, onClickLabel = stringResource(R.string.rd_a11y_open_event)) {
+                onOpenEvent(event.key)
+            }
+            .padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            Icon(
-                imageVector = if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
-                contentDescription = null,
-                tint = iconTint,
-                modifier = Modifier.size(15.dp),
-            )
+        AppIconBadge(info = app, icon = icon, size = 36.dp)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(
-                text = "$label: ${stringResource(if (ok) R.string.env_yes else R.string.env_no)}",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurface,
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.error,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (summary.isNotBlank()) {
+                Text(
+                    text = summary,
+                    style = MaterialTheme.typography.bodySmall.merge(TabularTextStyle),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = time,
+                style = MaterialTheme.typography.labelMedium.merge(TabularTextStyle),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+        Chevron()
     }
 }
 
-private fun formatShortTime(tsMs: Long): String = runCatching {
-    SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(tsMs))
-}.getOrDefault(tsMs.toString())
-
-// -------------------------------------------------------------------------------------------
-// Previews
-// -------------------------------------------------------------------------------------------
-
 @Preview(showBackground = true, name = "Overview Screen Light")
+@Preview(showBackground = true, name = "Overview Screen Dark", uiMode = android.content.res.Configuration.UI_MODE_NIGHT_YES)
+@Preview(showBackground = true, name = "Overview narrow", widthDp = 320, fontScale = 1.5f, locale = "en")
 @Composable
 fun OverviewScreenPreview() {
     val sampleState = CredGuardUiState(
         showSplash = false,
         rootGranted = true,
+        configLoaded = true,
         notificationsGranted = true,
         loading = false,
         status = DaemonStatus(
             running = true,
+            pid = 2831,
+            moduleInstalled = true,
+            batteryWhitelisted = true,
             selinuxMode = "Enforcing",
-            moduleVersion = "v0.4.0-beta.1 [D]",
+            moduleVersion = stringResource(R.string.app_version_badge),
             totalEvents = 142,
-            criticalEvents = 3,
+            criticalEvents = 1,
             baselineCount = 28,
             attachedProbes = 12,
         ),
@@ -716,16 +714,8 @@ fun OverviewScreenPreview() {
                 event = "uid_escalation",
                 comm = "su",
                 rawJson = "{}",
-                reason = "尝试提升至 root 权限",
+                oldUid = 10182,
                 newUid = 0,
-            ),
-            EventRecord(
-                unixTsMs = System.currentTimeMillis() - 600000,
-                severity = "info",
-                event = "ptrace",
-                comm = "system_server",
-                rawJson = "{}",
-                reason = "进程检测与调试",
             ),
         ),
         resolvedApps = mapOf(
@@ -737,71 +727,21 @@ fun OverviewScreenPreview() {
             ),
         ),
     )
+    OverviewPreviewContent(sampleState)
+}
 
+@Preview(showBackground = true, name = "Overview root denied", widthDp = 320, fontScale = 1.5f, locale = "zh-rCN")
+@Composable
+private fun OverviewRootDeniedPreview() {
+    OverviewPreviewContent(CredGuardUiState(rootGranted = false, loading = false, notificationsGranted = false))
+}
+
+@Composable
+private fun OverviewPreviewContent(state: CredGuardUiState) {
     CredGuardTheme(dynamicColor = false) {
         Surface {
             OverviewScreen(
-                state = sampleState,
-                listState = rememberLazyListState(),
-                onFixNotifications = {},
-                onRetryRoot = {},
-                onStartOrRestart = {},
-                onRequestStop = {},
-                onTestNotify = {},
-                onResetBaseline = {},
-                onOptimizeWakeWhitelist = {},
-                onOpenExportSheet = {},
-                onOpenLogs = {},
-                onOpenEvent = {},
-                onOpenPolicy = {},
-                onOpenScope = {},
-            )
-        }
-    }
-}
-
-@Preview(showBackground = true, name = "Overview Screen Dark", uiMode = android.content.res.Configuration.UI_MODE_NIGHT_YES)
-@Composable
-fun OverviewScreenDarkPreview() {
-    val sampleState = CredGuardUiState(
-        showSplash = false,
-        rootGranted = true,
-        notificationsGranted = true,
-        loading = false,
-        status = DaemonStatus(
-            running = true,
-            selinuxMode = "Enforcing",
-            moduleVersion = "v0.4.0-beta.1 [D]",
-            totalEvents = 142,
-            criticalEvents = 3,
-            baselineCount = 28,
-            attachedProbes = 12,
-        ),
-        events = listOf(
-            EventRecord(
-                unixTsMs = System.currentTimeMillis() - 120000,
-                severity = "critical",
-                event = "uid_escalation",
-                comm = "su",
-                rawJson = "{}",
-                reason = "尝试提升至 root 权限",
-                newUid = 0,
-            ),
-        ),
-        resolvedApps = mapOf(
-            10182 to ResolvedAppInfo(
-                uid = 10182,
-                label = "Termux",
-                packageName = "com.termux",
-                isSystem = false,
-            ),
-        ),
-    )
-
-    CredGuardTheme(darkTheme = true, dynamicColor = false) {
-        Surface {
-            OverviewScreen(
-                state = sampleState,
+                state = state,
                 listState = rememberLazyListState(),
                 onFixNotifications = {},
                 onRetryRoot = {},

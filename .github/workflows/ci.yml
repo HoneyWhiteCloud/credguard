@@ -190,6 +190,7 @@ jobs:
           for entry in \
             module.prop \
             config.toml \
+            action.sh \
             customize.sh \
             service.sh \
             uninstall.sh \
@@ -210,6 +211,7 @@ jobs:
           exec_entries = {
               "bin/credguard",
               "customize.sh",
+              "action.sh",
               "service.sh",
               "uninstall.sh",
               "META-INF/com/google/android/update-binary",
@@ -218,6 +220,7 @@ jobs:
               "module.prop",
               "config.toml",
               "customize.sh",
+              "action.sh",
               "service.sh",
               "uninstall.sh",
               "META-INF/com/google/android/update-binary",

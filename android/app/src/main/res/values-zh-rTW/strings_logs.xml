@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="logs_uid_escalation">UID 權限提升</string>
+    <string name="logs_creds_escalation">程序憑證權限提升</string>
+    <string name="logs_uid_restoration">UID 已還原</string>
+    <string name="logs_privileged_exec">異常特權執行</string>
+    <string name="logs_integrity_mismatch">檔案完整性驗證不符</string>
+    <string name="logs_events">事件</string>
+    <string name="logs_search">搜尋日誌</string>
+    <string name="logs_matches">已篩選 %1$d / %2$d 筆</string>
+    <string name="logs_copy_daemon">複製守護日誌</string>
+    <string name="logs_copy_events">複製篩選結果</string>
+    <string name="logs_clear_all">清除所有事件</string>
+    <string name="logs_stale">重新整理失敗，目前顯示上次讀取的日誌。</string>
+    <string name="logs_all_events">所有事件</string>
+    <string name="logs_info_warn">一般與警告</string>
+    <string name="logs_loading">正在讀取日誌…</string>
+    <string name="logs_none">尚無事件紀錄。</string>
+    <string name="logs_failed">無法讀取日誌，請下拉重試。</string>
+    <string name="logs_view_app_events">在事件清單中檢視</string>
+    <string name="logs_critical">高風險</string>
+    <string name="logs_warning">警告</string>
+</resources>

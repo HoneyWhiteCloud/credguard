@@ -8,9 +8,10 @@
 
 > 名称含义：`Cred`（Linux 内核进程凭据 `struct cred`）+ `Guard`（哨兵守护），专注于检测内核态权限提升、容器/沙箱逃逸与提权后持久化篡改行为。
 
-当前稳定版为 **[CredGuard v0.4.0 [E] Endorphin (Stable)](https://github.com/HoneyWhiteCloud/credguard/releases/tag/v0.4.0)**，版本码为 `4009000`。
-
-> 从首个内啡肽稳定版开始，控制端和测试 APK 使用固定的正式签名。旧调试签名 APK 无法直接覆盖升级。请先导出日志并备份配置，再按 [升级说明](CHANGELOG.md) 操作。两个 APK 的签名证书 SHA-256 均为 `D3AC4065568B213C7121AED0EFBF013C2E3DB9718C01412CFD6F2D6FEF1845BA`。
+> [!WARNING]
+> **v0.4.0 [E] 内啡肽稳定版已撤回。** 该版本的安装包已下线，当前没有可下载的稳定版。我们正在复查控制端的界面和交互。
+>
+> 模块更新清单已恢复至 [v0.4.0-beta.1 预览版](https://github.com/HoneyWhiteCloud/credguard/releases/tag/v0.4.0-beta.1)（版本码 7）。已经安装 v0.4.0 的用户请保留配置和日志，等待后续公告。预览版与正式版的 APK 签名可能不同，请勿直接降级。
 
 ---
 
@@ -101,12 +102,13 @@ credguard/
 - 内核支持 eBPF RingBuf（上游 Linux 5.8 起，厂商可能回移）、`CONFIG_BPF_SYSCALL=y`、`CONFIG_KPROBES=y`、`CONFIG_TRACEPOINTS=y`
 
 ### 安装步骤
-1. 在 Root 管理器中刷入模块刷机包 `dist/credguard-v0.4.0.zip` 并**重启手机**。
-2. 安装控制端 `dist/credguard-app-v0.4.0-release.apk`。
-3. 打开 **CredGuard** App：
-   - 在 Root 管理器中为 `CredGuard` 授予 Root 权限；
-   - 授予通知权限后，可点击 **「测试通知」** 验证从守护进程直达系统通知栏的完整链路。
-4. *(可选)* 安装 `dist/credguard-probe-v0.4.0-release.apk`（**CredGuard 靶机**）验收普通 App（`uid >= 10000`）的高危行为捕获与「按应用」时间线归因，验收完毕可直接卸载。
+
+以下步骤适用于同一版本的配套文件。请先在 [发布页](https://github.com/HoneyWhiteCloud/credguard/releases) 确认版本和分发通道。
+
+1. 备份配置与日志，在 Root 管理器中安装模块 ZIP 并重启手机。
+2. 安装配套的控制端 APK，打开 CredGuard，授予 Root 和通知权限。
+3. 点击「测试通知」验证从守护进程到系统通知栏的链路。
+4. 可选安装配套的靶机 APK，验证普通应用事件与按应用时间线。验收后可卸载靶机。
 
 ---
 

@@ -1,14 +1,11 @@
 # Changelog / 更新日志
 
-## v0.4.0 [E] Endorphin (Stable)
+## v0.4.0 [E] Endorphin (Stable) · 已撤回
 
-这是 CredGuard 首个内啡肽稳定版。支持 Android 12 及以上的 ARM64 设备，需要 Root 和具备 eBPF RingBuf、kprobe、tracepoint 支持的内核。
+> [!WARNING]
+> 此版本已撤回，安装包已下线。我们正在复查控制端的界面和交互。模块更新清单已恢复为发布前的 v0.4.0-beta.1（版本码 7）。已安装稳定版的用户请勿直接降级。
 
-### 升级前请阅读
-
-- 本版开始使用固定的正式 APK 签名。若旧版使用调试证书，Android 会拒绝覆盖安装。请先导出日志，另行备份 `/data/adb/credguard/config.toml`。确认备份可用后，再卸载签名不同的旧 APK 并安装新版。卸载 APK 会清除其本地偏好，重新安装后请检查 Root 和通知授权。
-- 请同时更新模块和控制端。用 Root 管理器安装 `credguard-v0.4.0.zip` 并重启，再安装 `credguard-app-v0.4.0-release.apk`。测试用的 `credguard-probe-v0.4.0-release.apk` 可选。
-- 两个 APK 的签名证书 SHA-256 均为 `D3AC4065568B213C7121AED0EFBF013C2E3DB9718C01412CFD6F2D6FEF1845BA`。文件校验值见随附的 `SHA256SUMS.txt`。
+以下为历史版本记录。签名标签保留，便于核查源代码。
 
 ### 主要变化
 

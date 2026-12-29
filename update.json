@@ -1,6 +1,6 @@
 {
-  "version": "v0.4.0",
-  "versionCode": 4009000,
-  "zipUrl": "https://github.com/HoneyWhiteCloud/credguard/releases/download/v0.4.0/credguard-v0.4.0.zip",
+  "version": "v0.4.0-beta.1",
+  "versionCode": 7,
+  "zipUrl": "https://github.com/HoneyWhiteCloud/credguard/releases/download/v0.4.0-beta.1/credguard-v0.4.0-beta.1.zip",
   "changelog": "https://raw.githubusercontent.com/HoneyWhiteCloud/credguard/main/CHANGELOG.md"
 }

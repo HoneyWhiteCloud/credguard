@@ -280,7 +280,8 @@ jobs:
           APKSIGNER="$(dirname "$AAPT2")/apksigner"
           for apk in "$APP_APK" "$PROBE_APK"; do
             report="$("$APKSIGNER" verify --verbose --print-certs "$apk")"
-            cert="$(awk '/^Signer #1 certificate SHA-256 digest:/ { print tolower($NF) }' <<<"$report")"
+            # Build Tools 37 reports "V2 Signer:" where older versions used "Signer #1".
+            cert="$(awk '/^(Signer #[0-9]+|V[0-9.]+ Signer:) certificate SHA-256 digest:/ { print tolower($NF) }' <<<"$report" | sort -u)"
             if [ "${{ steps.meta.outputs.channel_code }}" = E ] && [ "$GITHUB_REPOSITORY" = "HoneyWhiteCloud/credguard" ]; then
               if [ "$cert" != "d3ac4065568b213c7121aed0efbf013c2e3db9718c01412cfd6f2d6fef1845ba" ]; then
                 echo "::error::Unexpected stable signing certificate for $apk"
